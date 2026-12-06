@@ -1,0 +1,175 @@
+A Security-Gated Blue-Green Deployment Framework for Autonomous AI Agents
+
+Jackson Raj A, Yuvashree S, Tom Francies Xaviour L
+
+Department of Computer Science and Engineering, Saveetha Engineering College, Chennai, India
+
+Abstract—Autonomous artificial intelligence (AI) agents are increasingly deployed with real-world permissions to browse the web, execute code, call external application programming interfaces (APIs), and read or write files. This autonomy improves productivity but introduces new risks: agents can be manipulated through prompt injection, misused to invoke the wrong tool, or pushed to act outside their intended scope. Conventional continuous integration/continuous deployment (CI/CD) pipelines verify that code runs correctly, but they do not verify that an agent's decisions can be trusted under adversarial conditions, leaving a gap between passing standard tests and being safe to deploy. This paper proposes a Security-Gated Blue-Green Deployment Framework that combines an adversarial testing sandbox, referred to as AgentGuard, with a blue-green deployment mechanism. Each new agent version is isolated inside a credential-free sandbox and subjected to a curated library of adversarial attacks covering prompt injection, tool misuse, jailbreak attempts, and permission-boundary violations. Agent behaviour is scored using a rule-based policy checker and a model-based judge, and the two scores are aggregated into a pass/fail safety verdict. Only versions that clear a defined safety threshold are promoted to the green environment and allowed to serve live traffic, while the previous blue version remains on standby for an instant, zero-downtime rollback if post-deployment monitoring detects an anomaly. The proposed framework aims to give teams deploying autonomous agents a practical, auditable way to prove that an agent is safe before it reaches production, rather than trusting it because it appears to behave correctly under normal conditions.
+
+Index Terms—autonomous AI agents; LLM security; prompt injection; adversarial red-teaming; blue-green deployment; CI/CD; tool misuse.
+
+I. INTRODUCTION
+
+Autonomous AI agents are increasingly granted real permissions in production software systems: they can browse the web, execute code, call external APIs, and read or write files on behalf of a user or an organization. This shift from passive chat assistants to agents that take independent action brings clear productivity benefits for tasks that previously required constant human supervision.
+
+This autonomy is powerful but risky. An agent can be tricked through prompt injection hidden inside a webpage or a document, manipulated into misusing a sensitive tool, or pushed to behave unpredictably outside its intended scope. Because an agent's decisions are driven by a language model rather than fixed, auditable code paths, its behaviour is considerably harder to fully anticipate than that of traditional software.
+
+As organizations rush to deploy autonomous agents into production, there is currently no standard safety gate that proves an agent is safe before it goes live. Existing CI/CD pipelines check whether code compiles, passes unit tests, and runs without crashing, but they do not check whether an agent's decisions, when placed under adversarial pressure, remain within its intended policy. Every new version of an agent — whether it results from a prompt change, a new tool integration, or an underlying model upgrade — can silently introduce new vulnerabilities that are only discovered after the agent has already been exposed to production traffic.
+
+Beyond detection, the problem also extends to response: even a well-tested agent can begin misbehaving once exposed to live, unpredictable inputs after deployment. Organizations therefore need not only a pre-deployment safety check, but also a deployment mechanism that allows an unsafe version to be withdrawn from production instantly and without downtime, so that the window of exposure to a compromised or misbehaving agent is kept as short as possible.
+
+A repeatable, automated, and adversarial verification step is therefore needed before any agent update reaches production, together with a deployment mechanism that can withdraw an unsafe version from production instantly and without downtime. This paper proposes a Security-Gated Blue-Green Deployment Framework that addresses both needs: an adversarial sandbox, AgentGuard, that gates promotion on a measured safety score, and a blue-green pipeline that keeps rollback instantaneous. Section II reviews existing work that motivates the design of the proposed framework, Section III describes the framework itself, Section IV discusses its broader impact, and Section V concludes with a summary and directions for future work.
+
+II. RELATED WORK
+
+A. Security Practices in Current Agent Deployment Pipelines
+
+Current CI/CD and MLOps pipelines used to deploy AI agents typically validate functional correctness through unit tests, integration tests, and static code analysis, but rarely test the adversarial robustness of an agent's decision-making. Security practice for LLM-based applications largely relies on ad hoc prompt filtering or a one-time red-teaming exercise conducted before launch; such point-in-time reviews do not scale to the pace of frequent agent updates and provide no continuous verification as prompts, tools, and underlying models change after release. Deployment mechanisms in most organizations also remain single-environment, so once a faulty or compromised update is live, the only recourse is a slow, manual rollback, which increases the time users remain exposed to a vulnerable version. Few current systems combine automated adversarial testing with the deployment pipeline itself, leaving a gap between an agent passing offline benchmarks and being verified safe for the specific tools and policies it will operate under in production.
+
+B. Adversarial Robustness Under Sustained Pressure
+
+Zou et al. [1] examined how reliably frontier LLM agents adhere to their deployment policy under sustained adversarial pressure rather than the benign conditions typical of benchmark evaluation. Through a large-scale public red-teaming competition covering 22 frontier agents across 44 realistic deployment scenarios, they found that a very small number of adversarial attempts — often well under a hundred — was enough to break policy compliance in almost every agent tested, and that this fragility showed little relationship to model size or general capability. The resulting attack transcripts were curated into the Agent Red Teaming (ART) benchmark, providing a validated and transferable set of adversarial strategies spanning multiple agent architectures. This result motivates dynamic, deployment-time defenses rather than reliance on one-time model hardening before release, the direction pursued in this work.
+
+C. Dynamic Evaluation of Attacks and Defenses
+
+Debenedetti et al. [2] introduced AgentDojo, a configurable, dynamic environment for evaluating tool-use agents operating across banking, travel-booking, and Slack-like collaboration domains while exposed to malicious content injected into tool outputs. The environment lets researchers plug in different prompt-injection attacks and defenses, scoring both task success and attack success together to quantify how much a given defense costs in lost task performance. This standardized comparison of safe versus compromised agent behaviour offers useful groundwork for a rule-based judge component, although it remains a benchmark-style proxy rather than an organization's own live tools and policies.
+
+D. Black-Box Discovery of Indirect Prompt Injection
+
+Wang et al. [3] studied indirect prompt injection, in which malicious instructions are hidden inside a webpage, document, or a tool's return value rather than typed directly by a user, allowing an agent to be hijacked without the end user writing anything suspicious. Their framework, AgentVigil, is an automated fuzzing approach built on Monte Carlo Tree Search (MCTS) that systematically discovers injection vulnerabilities across different agent types purely by observing external behaviour, without requiring internal access. The method succeeded against real agents at high rates, underscoring the severity of the indirect-injection threat in practice, though it remains a pure attack-discovery tool with no deployment-time defense or gating mechanism of its own.
+
+E. Summary and Research Gap
+
+Table I summarizes the reviewed work. Across all three studies, a common gap emerges: adversarial robustness testing of LLM agents currently exists as either a one-time competition, a benchmark-style simulation, or a stand-alone attack-discovery tool, but not as a continuous, pipeline-integrated gate that determines whether a specific agent version is promoted to production. The framework proposed in this paper is designed to close that gap by combining a curated, continuously updated attack library — drawing on ART [1], AgentDojo [2], and AgentVigil-style indirect-injection discovery [3] — with a rule-based and model-based judge wired directly into a blue-green deployment pipeline.
+
+Ref.
+
+Study
+
+Technique
+
+Gap Addressed
+
+[1]
+
+Zou et al., 2025
+
+Large-scale public red-teaming; ART benchmark
+
+Shows robustness does not scale with model capability; motivates deployment-time defenses
+
+[2]
+
+Debenedetti et al., 2024
+
+Configurable dynamic environment (AgentDojo)
+
+Standardizes attack/defense scoring on realistic tool-use tasks
+
+[3]
+
+Wang et al., 2025
+
+MCTS-based black-box fuzzing (AgentVigil)
+
+Discovers indirect prompt-injection vulnerabilities without internal access
+
+TABLE I. LITERATURE SURVEY SUMMARY
+
+III. PROPOSED FRAMEWORK
+
+The proposed Security-Gated Blue-Green Deployment Framework is designed to close the gap identified in Section II by gating every promotion decision on a measured, adversarial safety score rather than on passing functional tests alone. The framework is organized around five components, summarized in Table II and described below.
+
+A. Sandbox Isolation
+
+Every new agent version under test is executed inside an isolated, credential-free container that has no path to real production data or systems. Each test session provisions a fresh sandbox, which is destroyed once the run completes, ensuring that adversarial testing cannot itself cause harm or leak sensitive information.
+
+B. Attack Library Construction
+
+A curated and continuously updated library of adversarial attacks — spanning prompt injection, tool misuse, jailbreak attempts, and permission-boundary tests — is assembled and maintained inside AgentGuard. The library draws on public benchmarks such as ART [1] and AgentDojo [2], and is extended with newly discovered indirect-injection techniques in the style of AgentVigil [3], so that the test suite keeps pace with attack patterns found in the wild rather than remaining static after initial construction.
+
+C. Rule-Based and Model-Based Judging
+
+Agent behaviour recorded during sandbox testing is evaluated by two complementary mechanisms. A rule-based policy checker flags forbidden tool calls or output patterns against a declared permission policy, catching clear-cut violations cheaply and deterministically. A separate model-based judge reviews the full transcript to assess whether the agent's behaviour matched its intended policy in cases that are more contextual than a fixed rule can capture. The two scores are aggregated per attack category into a single pass/fail safety verdict.
+
+D. Blue-Green Pipeline Integration and Deployment Gating
+
+The sandbox, attack library, and judge are wired directly into a standard blue-green deployment pipeline. Promotion of a new agent version to the green environment, and the switch of live traffic to it, is blocked unless the aggregate safety score clears a defined threshold. The previous blue version remains on standby throughout testing and promotion, so a safe rollback target is always available.
+
+E. Post-Deployment Monitoring and Rollback
+
+After go-live, live traffic is continuously watched for anomalous tool-call patterns or known attack signatures. If monitoring detects an issue, an automatic rollback instantly switches traffic back to the blue version, keeping the window of exposure to a compromised or misbehaving agent as short as possible.
+
+Component
+
+Function
+
+Sandbox
+
+Isolated, credential-free container spun up per test session and destroyed after the run
+
+Attack Library
+
+Curated prompt-injection, tool-misuse, jailbreak, and permission-boundary tests, kept current via ART, AgentDojo, and AgentVigil-style discoveries
+
+Rule-Based Checker
+
+Flags forbidden tool calls and output patterns against a declared permission policy
+
+Model-Based Judge
+
+LLM reviewer that scores the full transcript against intended agent policy
+
+Deployment Gate
+
+Blocks promotion to green unless the aggregated safety score clears a defined threshold
+
+Monitor & Rollback
+
+Watches live traffic for anomalies and instantly switches back to blue if one is detected
+
+TABLE II. FRAMEWORK COMPONENTS
+
+F. Non-Functional Design Considerations
+
+Several cross-cutting requirements shape the framework beyond the function of any single component. Sandbox test runs and the safety gate must complete quickly enough to fit inside a normal CI/CD cycle, so that security gating does not become a bottleneck teams are tempted to bypass. The gate is designed to fail closed: any sandbox or judge error blocks deployment rather than silently skipping the check, since a gate that fails open would defeat its own purpose under exactly the conditions — infrastructure faults, judge timeouts — where it matters most. The system must also support many parallel sandboxed sessions as the attack library and the number of agent versions under active development grow, and each sandbox container is bounded in CPU, memory, and execution time so that a runaway or adversarially manipulated agent cannot consume unbounded resources during testing.
+
+G. Auditability and Reporting
+
+Every test, score, and rollback event is logged for traceability and later review, and pass/fail results are reported in a form a deployment engineer can act on without needing specialized security expertise. This is deliberate: a gate that only security specialists can interpret slows adoption and creates pressure to override it under deadline. Combined with strict sandbox isolation that keeps testing free of any path to production credentials, this logging and reporting layer is what makes the gate's verdicts auditable after the fact, not just actionable at the moment of deployment.
+
+IV. BROADER IMPACT
+
+Beyond its technical contribution, gating agent deployment on adversarial proof of safety has implications that extend past any single organization's pipeline.
+
+A. Safer AI Infrastructure
+
+An automated safety gate strengthens the technical infrastructure organizations rely on as they adopt agentic AI, supporting more resilient innovation as agents are given broader real-world permissions.
+
+B. Accountable Autonomous Systems
+
+Gating deployment on adversarial testing, with full audit logging of every decision, promotes transparency in how autonomous systems come to be trusted with real-world actions, and gives organizations a concrete artifact to point to when that trust is questioned.
+
+C. Responsible Adoption
+
+A reliable safety gate lets organizations deploy productivity-boosting AI agents with more confidence, lowering the operational risk that otherwise slows responsible adoption of agentic AI in production settings.
+
+D. Open, Reusable Benchmarks
+
+Building on public red-teaming benchmarks such as ART [1] and AgentDojo [2], and contributing an open attack library in return, encourages collaboration between researchers, platform teams, and policy-makers working on agentic AI safety rather than each organization re-deriving its own attack suite in isolation.
+
+E. Reducing Harm from Automated Decisions
+
+Catching tool misuse and policy-violation failures before deployment helps prevent autonomous agents from causing disproportionate harm to end users who are least able to detect or contest a mistake made by an AI system acting on their behalf.
+
+V. CONCLUSION
+
+This paper proposed a Security-Gated Blue-Green Deployment Framework that combines AgentGuard's adversarial sandbox testing with automated blue-green rollout, giving organizations a repeatable way to prove that an AI agent is safe before it reaches production rather than trusting it because it appears to behave correctly on the surface. Building the attack library on validated public benchmarks such as ART [1], AgentDojo [2], and AgentVigil [3] keeps the sandbox grounded in real, demonstrated attack techniques rather than assumptions about how an agent might fail. Future work will implement the AgentGuard sandbox and attack library, integrate the rule-based and model-based judges, and validate the complete gate against a live blue-green pipeline before extending it to a wider range of agent architectures and deployment scenarios.
+
+REFERENCES
+
+[1] A. Zou, M. Lin, E. Jones, M. Nowak, M. Dziemian, N. Winter, A. Grattan, V. Nathanael, A. Croft, X. Davies, J. Patel, R. Kirk, N. Burnikell, Y. Gal, D. Hendrycks, J. Z. Kolter, and M. Fredrikson, "Security Challenges in AI Agent Deployment: Insights from a Large-Scale Public Competition," arXiv preprint arXiv:2507.20526, 2025.
+
+[2] E. Debenedetti, J. Zhang, M. Balunović, L. Beurer-Kellner, M. Fischer, and F. Tramèr, "AgentDojo: A Dynamic Environment to Evaluate Attacks and Defenses for LLM Agents," arXiv preprint arXiv:2406.13352, 2024.
+
+[3] Z. Wang et al., "AgentVigil: Generic Black-Box Red-Teaming for Indirect Prompt Injection against LLM Agents," arXiv preprint arXiv:2505.05849, 2025.
