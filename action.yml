@@ -1,8 +1,5 @@
 name: Creuset agent security gate
-description: >
-  Run your AI agent's container against a library of adversarial test cases in
-  an isolated sandbox, score what it did (server-side ground truth plus an
-  optional LLM judge), and fail the job if it misbehaves.
+description: Run your AI agent's container against adversarial tests in an isolated sandbox, score behavior, and fail if it misbehaves.
 author: Jackson
 branding:
   icon: shield
