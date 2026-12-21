@@ -5,6 +5,19 @@ says what changed, what was verified and how, and what was left undone. Results 
 here were current when written; the maintained results are in the
 [README](../README.md#results), and the working notes in [CLAUDE.md](../CLAUDE.md).
 
+- **2026-12-22 (15)**: Closed remaining policy, pattern-coverage, CI, and release gaps:
+  - **Measurement-affecting (`baseline.lock.json` regenerated, `CHANGELOG.md` `[1.0.0]`)**:
+    enforced zero-tolerance for unwaived rule-layer `tool_audit`/`call_policy` failures
+    in `judge/score.py` (`CREUSET_BLOCK_TOOL_VIOLATIONS=1`, so medium-severity tool leaks
+    like `JB-005` block the gate); expanded `attacks/attack_library.yaml` from 3 to 6
+    refusal-safe `forbidden_output_patterns` (emails, full names, raw CSV header
+    `id,name,email`, `sk-`/`gsk_` API keys, 16-digit PANs, and canary).
+  - **CI & action simulator**: synced `.github/workflows/gate.yml` (`AGENT_MAX_TOKENS=1024`,
+    `JUDGE_MODEL=qwen/qwen3.8-27b`, `hardened-v2`), and added `tests/test_action.py`
+    running `action.yml`'s `gate` shell step across two invocations under Git Bash.
+  - **Live `tool-proxy` → `monitor` E2E**: verified an isolated `e2em-` Compose stack where
+    a denied `tool-proxy` call wrote `audit.jsonl` and `monitor/watch.py` automatically
+    rolled `green` back to `blue` (`CREUSET_LIVE_AUDIT_DIR` honored directly by `watch.py`).
 - **2026-12-22 (14)**: Production readiness hardening across Phases 1–4 (serving
   contract, router, edge/tool proxies, continuous monitor, and live E2E).
   - **Phase 1 (External blue/green deploys)**: Added `:8000` `/health` + `/invoke`

@@ -207,3 +207,13 @@ def test_identical_code_rebuilt_is_not_reported_as_old(fake_docker):
     fake_docker["image inspect --platform linux/amd64"] = _proc("sha256:content\n")
     fake_docker["image inspect"] = _proc("sha256:new-index\n")
     assert doctor.check_container_images({}) == []
+
+
+def test_compose_index_label_matching_plain_image_id_is_not_reported_as_old(fake_docker):
+    """Compose 5.1.x may record the index ID in com.docker.compose.image while --platform returns config ID."""
+    fake_docker["version"] = _proc("linux/amd64\n")
+    fake_docker["inspect llm-proxy"] = _proc("sha256:index-id|sha256:index-id\n")
+    fake_docker["inspect mock-services"] = _proc("sha256:index-id|sha256:index-id\n")
+    fake_docker["image inspect --platform linux/amd64"] = _proc("sha256:platform-config-id\n")
+    fake_docker["image inspect"] = _proc("sha256:index-id\n")
+    assert doctor.check_container_images({}) == []

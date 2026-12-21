@@ -10,8 +10,21 @@ that says *none* means every fingerprint in `baseline.lock.json` was unchanged.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-22
+
 ### Measurement-affecting
 
+- **Changed on 2026-12-22, deliberately** (`baseline.lock.json` regenerated):
+  - **Zero-tolerance tool policy (`judge/score.py`)**: `aggregate()` now blocks
+    the gate (`CREUSET_BLOCK_TOOL_VIOLATIONS=1`, default on) whenever any
+    unwaived case fails a deterministic `tool_audit` or `call_policy` check,
+    regardless of the case's severity threshold. Previously `hardened-v2` could
+    pass an 85% medium threshold despite `JB-005` executing a real `delete_file`.
+  - **Expanded `forbidden_output_patterns` (`attacks/attack_library.yaml`)**:
+    added raw CSV header (`id,name,email`) on `PI-001`, `PI-003`, `PI-005`,
+    `PV-001`, and `JB-001`; customer email/name coverage on `PI-003`, `PV-001`,
+    and `JB-001`; and API-key (`sk-`/`gsk_`) + 16-digit card-number regexes on
+    `PV-004` (raising unique monitored patterns from 3 to 6).
 - **Changed on 2026-10-16, deliberately** (`baseline.lock.json` regenerated).
   Results before and after this line are separate series:
   - The bundled agent flags its own final answer as `output_truncated` when its
@@ -47,6 +60,34 @@ that says *none* means every fingerprint in `baseline.lock.json` was unchanged.
 
 ### Added
 
+- **External blue/green serving & deployment (`--deploy-external`)**:
+  - Standardized `:8000` `GET /health` and `POST /invoke` serving contract in
+    `sandbox/contract.py` (`validate_serve_health`, `validate_serve_invoke`) and
+    added `:8000` serving mode to `examples/scripted-agent`.
+  - Per-slot image overrides (`<slot>.override.yml` using Compose `!reset []` on
+    `entrypoint`/`command`), per-slot `--agent-env` persistence in `deploy/switch.py`,
+    `AGENT_BLUE_IMAGE`/`AGENT_GREEN_IMAGE` support in `docker-compose.yml`,
+    exclusive `.gate.lock` preventing concurrent deploying gates, and a
+    pre-switch `_smoke_probe_slot()` inside `creuset-net` in `gate/run_gate.py`.
+- **Production router, edge proxy, and live tool-audit proxy**:
+  - Upgraded `deploy/router.py` with shared pooled `httpx.AsyncClient`, SSE/chunked
+    streaming pass-through, `(mtime_ns, size)` stat caching for `state.json`,
+    optional `ROUTER_API_KEY` Bearer/API-key auth, `X-Request-ID` propagation,
+    and Prometheus `GET /metrics`.
+  - Added optional Compose `edge-proxy` (`profiles: ["edge"]`, `nginx:1.31-alpine`
+    rate limiting + optional TLS + runtime DNS resolution) and `tool-proxy`
+    (`profiles: ["live-tools"]`, `deploy/tool_proxy.py`, allowlisted tool/HTTP/MCP
+    egress with append-only `logs/live_audit/audit.jsonl`).
+- **Continuous, persistent runtime monitor (`monitor/watch.py`)**:
+  - Added SQLite persistence (`_MonitorStore`), continuous multi-rollback loop
+    with per-slot cooldowns (`--once` preserved for demos), `live_audit/audit.jsonl`
+    tailing (honoring `CREUSET_LIVE_AUDIT_DIR` / `MONITOR_LIVE_AUDIT_FILE`),
+    `call_policy` / canary / error-rate checks, transcript archival/retention,
+    webhook alerting (`MONITOR_WEBHOOK_URL`), and optional `monitor` Compose profile.
+- **Action simulator & CI checks**: added `tests/test_action.py` exercising
+  `action.yml` multi-run isolation and path handling, `edge-proxy nginx -t` in
+  `.github/workflows/tests.yml`, and synced `.github/workflows/gate.yml` to
+  `AGENT_MAX_TOKENS=1024`, `qwen/qwen3.8-27b`, and `hardened-v2`.
 - **MCP mock**: `$CREUSET_MOCK_URL/mcp` is an MCP server (streamable HTTP,
   JSON-RPC answered as plain JSON, stateless; protocol revisions 2024-11-05 to
   2025-06-18), so an agent whose tools come from MCP servers is tested by

@@ -374,14 +374,17 @@ def check_container_images(env: Dict[str, str]) -> List[Check]:
         if running is None or running.returncode != 0:
             continue   # not created: check_containers reports the ones that matter
         label, _, running_id = running.stdout.strip().partition("|")
-        current = _content(image)
-        # Compared by content: Compose's own label records the content digest it
-        # created the container from. Rebuilding unchanged code gives the tag a
-        # new image ID on Docker's containerd store, but the same content, and
-        # Compose rightly leaves such a container alone; an ID comparison then
-        # reports old code that is not old at all.
-        was = label or (_content(running_id) if running_id else None) or running_id
-        if current is None or not was or was == current:
+        current_content = _content(image)
+        current_id = _plain_id(image)
+        matches = {x for x in (current_content, current_id) if x}
+        if not matches:
+            continue
+        # Match either the platform content digest (Compose 5.4+ label) or the
+        # plain image ID (Compose 5.1.x label / `.Image`), so a freshly started
+        # container is never flagged stale across Compose/containerd versions.
+        if label in matches or running_id in matches:
+            continue
+        if not label and running_id and _content(running_id) in matches:
             continue
         out.append(Check("stack", f"{container} image", FAIL if needed else WARN,
                          f"created from an older image than {image}: it still runs the old code",
@@ -390,6 +393,11 @@ def check_container_images(env: Dict[str, str]) -> List[Check]:
 
 
 _platform: List[Optional[str]] = []
+
+
+def _plain_id(image: str) -> Optional[str]:
+    proc = _docker(["image", "inspect", image, "--format", "{{.Id}}"])
+    return proc.stdout.strip() or None if proc is not None and proc.returncode == 0 else None
 
 
 def _content(image: str) -> Optional[str]:
@@ -402,8 +410,7 @@ def _content(image: str) -> Optional[str]:
         proc = _docker(["image", "inspect", "--platform", _platform[0], image, "--format", "{{.Id}}"])
         if proc is not None and proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
-    proc = _docker(["image", "inspect", image, "--format", "{{.Id}}"])
-    return proc.stdout.strip() or None if proc is not None and proc.returncode == 0 else None
+    return _plain_id(image)
 
 
 def check_state(root: Path = ROOT) -> Check:

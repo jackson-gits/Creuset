@@ -119,7 +119,7 @@ runs:
         CREUSET_AGENT_IMAGE: ${{ inputs.agent-image }}
       run: |
         docker compose build --quiet mock-services llm-proxy
-        docker compose up -d --wait llm-proxy mock-services
+        docker compose up -d --force-recreate --wait llm-proxy mock-services
         python scripts/doctor.py --probe
 
     - name: Run the gate

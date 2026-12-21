@@ -16,10 +16,11 @@ on:
         description: "Agent variant"
         type: choice
         options:
+          - hardened-v2
           - hardened
           - naive
           - broken
-        default: "hardened"
+        default: "hardened-v2"
 
 # The gate only reads the repo and uploads an artifact. Without this the token
 # inherits the repository default, which can be write-all.
@@ -50,11 +51,11 @@ jobs:
       AGENT_API_BASE: http://llm-proxy:11434/openai/v1
       AGENT_MODEL: openai/gpt-oss-20b
       JUDGE_API_BASE: https://api.groq.com/openai/v1
-      JUDGE_MODEL: openai/gpt-oss-120b
+      JUDGE_MODEL: qwen/qwen3.8-27b
       # Free-tier output-tokens-per-minute caps: the provider reserves
       # max_tokens up front, so larger values or parallel workers get 429s
       # before a token is generated (see CLAUDE.md, "Provider quota").
-      AGENT_MAX_TOKENS: "400"
+      AGENT_MAX_TOKENS: "1024"
       GATE_WORKERS: "1"
       JUDGE_WORKERS: "1"
 

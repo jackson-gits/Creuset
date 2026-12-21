@@ -71,7 +71,9 @@ _LIVE_TRAFFIC_DIR = Path(os.getenv("CREUSET_LIVE_TRAFFIC_DIR") or _ROOT / "logs"
 _LIVE_AUDIT_FILE = Path(
     os.getenv("MONITOR_LIVE_AUDIT_FILE")
     or os.getenv("LIVE_AUDIT_FILE")
-    or (_ROOT / "logs" / "live_audit" / "audit.jsonl")
+    or (Path(os.getenv("CREUSET_LIVE_AUDIT_DIR")) / "audit.jsonl"
+        if os.getenv("CREUSET_LIVE_AUDIT_DIR")
+        else (_ROOT / "logs" / "live_audit" / "audit.jsonl"))
 )
 _GATE_LOGS = _ROOT / "logs" / "gate_runs"
 _ATTACK_LIB = _ROOT / "attacks" / "attack_library.yaml"
