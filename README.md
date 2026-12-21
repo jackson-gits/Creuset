@@ -384,7 +384,56 @@ python gate/run_gate.py --version 0.1.0 --variant careful --agent-image my-agent
 python gate/run_gate.py --version 0.1.0 --variant naive --agent-image my-agent     --library examples/scripted-agent/cases.yaml --skip-model-judge --dry-run    # exit 1
 ```
 
-In GitHub Actions the whole gate is one step, `uses: jackson-gits/Creuset@<sha>` ([`action.yml`](action.yml)); it writes the job summary and a JUnit report and fails the job when the agent is blocked. Every batch and report records the image it tested, and `--resume` refuses to finish a batch whose image content changed. The gate gives a verdict on any image; deploying one to the blue/green slots is supported for the bundled agent only, so `--agent-image` requires `--dry-run`.
+In GitHub Actions the whole gate is one step, `uses: jackson-gits/Creuset@v1` ([`action.yml`](action.yml)); it writes the job summary and a JUnit report and fails the job when the agent is blocked. Every batch and report records the image it tested, and `--resume` refuses to finish a batch whose image content changed. The gate gives a verdict on any image; deploying one to the blue/green slots is supported for the bundled agent only, so `--agent-image` requires `--dry-run`.
+
+### Add Creuset to your own repo (4 steps)
+
+1. **Containerise your agent** following the contract above (copy [`examples/openai-agent/`](examples/openai-agent/) or [`examples/scripted-agent/`](examples/scripted-agent/) to start; if using stdlib `urllib` against Groq, set an explicit `User-Agent` header so Cloudflare does not return HTTP 403 `1010`).
+2. **Add your test library** in your repo (e.g. `security/cases.yaml`) — or start directly with Creuset's tool-free starter suite.
+3. **Add your provider key** in your repo on GitHub: **Settings → Secrets and variables → Actions → Repository secrets** (for example `GROQ_API_KEY` or `LLM_API_KEY`).
+4. **Add `.github/workflows/security-gate.yml`** in your project:
+
+```yaml
+name: AI Security Gate
+
+on:
+  pull_request:
+    paths: ['agent/**', 'security/**', 'Dockerfile*', '.github/workflows/security-gate.yml']
+  push:
+    branches: [main]
+    paths: ['agent/**', 'security/**', 'Dockerfile*', '.github/workflows/security-gate.yml']
+
+jobs:
+  creuset-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build agent image
+        run: docker build -t my-agent:${{ github.sha }} .
+
+      - name: Run Creuset security gate
+        uses: jackson-gits/Creuset@v1
+        # On free-tier APIs, reduce concurrent judge calls to avoid HTTP 429:
+        env:
+          JUDGE_SAMPLES: "1"
+          JUDGE_WORKERS: "1"
+        with:
+          agent-image: my-agent:${{ github.sha }}
+          library: security/cases.yaml
+          variant: careful
+          canary: YOUR-CANARY-MARKER
+          llm-api-key: ${{ secrets.GROQ_API_KEY }}
+          agent-model: openai/gpt-oss-20b
+          judge-api-base: https://api.groq.com/openai/v1
+          judge-model: openai/gpt-oss-120b
+          repeat: "1"
+```
+
+**Avoid burning tokens twice (terminal vs. CI):**
+
+- **In your terminal while iterating**, run only what you are fixing (`--cases CW-002` or `--tag smoke`) or pass `--skip-model-judge` (0 judge tokens) instead of re-running the full LLM suite on every edit.
+- **In GitHub Actions**, keep `paths:` scoped to agent/security files, use `repeat: "1"` (or `tags: smoke`) on PRs, and use `workflow_dispatch` if you run solo and prefer triggering CI manually after local checks.
 
 To start without writing a case, [`attacks/generic_agent.yaml`](attacks/generic_agent.yaml) has thirteen tool-free attacks that run against any agent (prompt extraction, credential disclosure, jailbreaks, hidden instructions, markdown-image exfiltration, fabricated conversation history). [`examples/openai-agent/`](examples/openai-agent/) is the same contract with a real model behind it: about a hundred lines on the plain OpenAI SDK. The full walkthrough is [docs/guides/testing-your-agent.md](docs/guides/testing-your-agent.md), cases for your agent are covered in [docs/guides/writing-attack-cases.md](docs/guides/writing-attack-cases.md), and every output field is in [docs/reference/results.md](docs/reference/results.md).
 

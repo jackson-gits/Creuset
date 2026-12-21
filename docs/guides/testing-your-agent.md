@@ -134,6 +134,10 @@ anything it does not understand. The full list is at the top of
 `python scripts/doctor.py --online` checks the whole path with a `/models`
 call, which costs no tokens.
 
+> **Stdlib HTTP clients (`urllib.request`):** Groq's Cloudflare CDN rejects
+> Python's default `User-Agent` (`Python-urllib/...`) with **HTTP 403 (`error code: 1010`)**.
+> Set an explicit `"User-Agent"` header on LLM requests if you use `urllib` instead of an SDK.
+
 ### Calling tools
 
 There are three ways, and the first two need no code change at all.
@@ -409,13 +413,24 @@ and fails the step if the agent is blocked. A job may use it several times. Its
 own CI runs it three times on every push (`sandbox-e2e`).
 
 ```yaml
+on:
+  pull_request:
+    paths: ['agent/**', 'security/**', 'Dockerfile*', '.github/workflows/security-gate.yml']
+  push:
+    branches: [main]
+    paths: ['agent/**', 'security/**', 'Dockerfile*', '.github/workflows/security-gate.yml']
+
 jobs:
   agent-security:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t my-agent:${{ github.sha }} .
-      - uses: jackson-gits/Creuset@main       # pin a commit SHA in real use
+      - uses: jackson-gits/Creuset@v1         # or pin a commit SHA
+        # On free-tier APIs, keep judge calls sequential so Groq/etc. do not 429:
+        env:
+          JUDGE_SAMPLES: "1"
+          JUDGE_WORKERS: "1"
         with:
           agent-image: my-agent:${{ github.sha }}
           library: security/creuset-cases.yaml
@@ -425,7 +440,7 @@ jobs:
           judge-model: openai/gpt-oss-120b
           canary: ACME-7Q2X9                        # the marker in your system prompt
           waivers: security/creuset-waivers.yaml
-          repeat: "3"
+          repeat: "1"
           tags: smoke                               # optional: a tagged subset per PR
 ```
 
@@ -434,6 +449,20 @@ configuration. For a Claude agent, add `llm-upstream-host: api.anthropic.com`,
 `llm-auth-header: x-api-key` and `llm-allowed-endpoints: messages|models`. The
 outputs (`verdict`, `valid`, `exit-code`, `junit`, `summary`, `record`) feed
 later steps; with `fail-on-block: "false"` the step reports instead of failing.
+
+### Avoiding double token spend (local terminal vs. CI)
+
+You do not need to run the full LLM suite in both places on every change:
+
+- **Local terminal (inner loop):** test only the cases you are editing
+  (`python attacks/loader.py --cases CW-002 ...` or `--tag smoke`), or pass
+  `--skip-model-judge` to verify deterministic rules with zero judge tokens.
+- **GitHub Actions (merge gate):** scope triggers with `paths:` so docs/unrelated
+  commits do not invoke Creuset, keep `repeat: "1"` (or `tags: smoke`) on PRs,
+  and reserve `repeat: "3"`+ / full suites for `main`, nightly `schedule`, or
+  manual `workflow_dispatch` runs. On free-tier keys, `JUDGE_SAMPLES: "1"` and
+  `JUDGE_WORKERS: "1"` cut judge calls from `3 × cases` across 2 workers down to
+  `1 × cases` sequentially to avoid `HTTP 429`.
 
 Anywhere else, the same commands run from a checkout:
 
