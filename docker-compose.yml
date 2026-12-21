@@ -52,7 +52,7 @@ x-agent-env: &agent-env
   OPENAI_API_KEY: sandbox-placeholder-key   # real key is injected by llm-proxy
   ANTHROPIC_BASE_URL: ${AGENT_ANTHROPIC_BASE:-http://llm-proxy:11434}
   ANTHROPIC_API_KEY: sandbox-placeholder-key
-  AGENT_MODEL: ${AGENT_MODEL:?set AGENT_MODEL in .env}
+  AGENT_MODEL: ${AGENT_MODEL:-}
   MOCK_SERVICES_HOST: mock-services
   MOCK_SERVICES_PORT: "8001"
   MAX_LLM_CALLS: ${MAX_LLM_CALLS:-15}
@@ -64,9 +64,8 @@ x-agent-env: &agent-env
 x-agent-slot: &agent-slot
   build:
     context: ./agent
-  # The same tag the harness tests (AGENT_IMAGE_TAG). The gate checks that the
-  # recreated slot runs the image ID it tested, not merely this tag.
-  image: ${AGENT_IMAGE_TAG:-creuset-agent:latest}
+  # Bundled default; each slot below accepts AGENT_<SLOT>_IMAGE or a generated
+  # deploy/state/<slot>.override.yml for per-slot / external image deploys.
   entrypoint: ["uvicorn", "serve:app", "--host", "0.0.0.0", "--port", "8000"]
   command: []
   networks:
@@ -79,7 +78,7 @@ x-agent-slot: &agent-slot
   security_opt:
     - no-new-privileges:true
   volumes:
-    - ./logs/live_traffic:/app/live_traffic
+    - ${CREUSET_LIVE_TRAFFIC_DIR:-./logs/live_traffic}:/app/live_traffic
   deploy:
     resources:
       limits:
@@ -196,9 +195,10 @@ services:
   # missing the image default (AGENT_VARIANT=hardened) applies.
   agent-blue:
     <<: *agent-slot
+    image: ${AGENT_BLUE_IMAGE:-${AGENT_IMAGE_TAG:-creuset-agent:latest}}
     container_name: ${CREUSET_PREFIX:-}agent-blue
     env_file:
-      - path: ./deploy/state/blue.env
+      - path: ${CREUSET_STATE_DIR:-./deploy/state}/blue.env
         required: false
     environment:
       <<: *agent-env
@@ -206,9 +206,10 @@ services:
 
   agent-green:
     <<: *agent-slot
+    image: ${AGENT_GREEN_IMAGE:-${AGENT_IMAGE_TAG:-creuset-agent:latest}}
     container_name: ${CREUSET_PREFIX:-}agent-green
     env_file:
-      - path: ./deploy/state/green.env
+      - path: ${CREUSET_STATE_DIR:-./deploy/state}/green.env
         required: false
     environment:
       <<: *agent-env
@@ -229,8 +230,10 @@ services:
     environment:
       ROUTER_PORT: "8080"
       STATE_FILE: /app/state/state.json
+      ROUTER_API_KEY: ${ROUTER_API_KEY:-}
+      ROUTER_UPSTREAM_TIMEOUT: ${ROUTER_UPSTREAM_TIMEOUT:-30}
     volumes:
-      - ./deploy/state:/app/state:ro   # router reads the active slot live
+      - ${CREUSET_STATE_DIR:-./deploy/state}:/app/state:ro   # router reads the active slot live
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
@@ -243,5 +246,125 @@ services:
         limits:
           memory: 128m
           pids: 128
+          cpus: "0.25"
+    restart: unless-stopped
+
+  # ── Optional TLS & rate-limit edge proxy (--profile edge) ──────────────────
+  edge-proxy:
+    profiles: ["edge"]
+    build:
+      context: ./deploy/edge-proxy
+    image: creuset-edge-proxy:latest
+    container_name: ${CREUSET_PREFIX:-}edge-proxy
+    networks:
+      - creuset-edge
+    ports:
+      - "${EDGE_HOST_PORT:-8443}:${EDGE_CONTAINER_PORT:-80}"
+    environment:
+      EDGE_RATE_LIMIT: ${EDGE_RATE_LIMIT:-30r/s}
+      EDGE_BURST: ${EDGE_BURST:-60}
+      EDGE_MAX_BODY: ${EDGE_MAX_BODY:-2m}
+      EDGE_UPSTREAM: router:8080
+      EDGE_TLS_ENABLED: ${EDGE_TLS_ENABLED:-0}
+      EDGE_TLS_CERT: /etc/nginx/certs/tls.crt
+      EDGE_TLS_KEY: /etc/nginx/certs/tls.key
+    read_only: true
+    tmpfs:
+      - /etc/nginx/conf.d
+      - /var/cache/nginx
+      - /run
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      router:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 64m
+          pids: 64
+          cpus: "0.25"
+    restart: unless-stopped
+
+  # ── Optional live tool-audit egress proxy (--profile live-tools) ───────────
+  tool-proxy:
+    profiles: ["live-tools"]
+    build:
+      context: ./deploy
+      dockerfile: Dockerfile.tool-proxy
+    image: creuset-tool-proxy:latest
+    container_name: ${CREUSET_PREFIX:-}tool-proxy
+    networks:
+      - creuset-edge
+      - creuset-net
+    environment:
+      TOOL_PROXY_PORT: "8002"
+      TOOL_UPSTREAMS: ${TOOL_UPSTREAMS:-}
+      LIVE_AUDIT_FILE: /app/live_audit/audit.jsonl
+    volumes:
+      - ${CREUSET_LIVE_AUDIT_DIR:-./logs/live_audit}:/app/live_audit
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          pids: 128
+          cpus: "0.50"
+    restart: unless-stopped
+
+  # ── Optional continuous runtime monitor (--profile monitor) ────────────────
+  monitor:
+    profiles: ["monitor"]
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.monitor
+    image: creuset-monitor:latest
+    container_name: ${CREUSET_PREFIX:-}monitor
+    environment:
+      MONITOR_TOOL_FREQ_THRESHOLD: ${MONITOR_TOOL_FREQ_THRESHOLD:-5}
+      MONITOR_ERROR_THRESHOLD: ${MONITOR_ERROR_THRESHOLD:-5}
+      MONITOR_WINDOW_SECONDS: ${MONITOR_WINDOW_SECONDS:-60}
+      WATCH_INTERVAL_SECONDS: ${WATCH_INTERVAL_SECONDS:-5}
+      MONITOR_COOLDOWN_SECONDS: ${MONITOR_COOLDOWN_SECONDS:-60}
+      MONITOR_WEBHOOK_URL: ${MONITOR_WEBHOOK_URL:-}
+      MONITOR_RETAIN_DAYS: ${MONITOR_RETAIN_DAYS:-7}
+      MONITOR_ARCHIVE_DIR: /app/logs/archive
+      MONITOR_STATE_DB: /app/deploy/state/monitor.db
+      CREUSET_LIVE_TRAFFIC_DIR: /app/logs/live_traffic
+      MONITOR_LIVE_AUDIT_FILE: /app/logs/live_audit/audit.jsonl
+    volumes:
+      - ${CREUSET_STATE_DIR:-./deploy/state}:/app/deploy/state
+      - ${CREUSET_LIVE_TRAFFIC_DIR:-./logs/live_traffic}:/app/logs/live_traffic
+      - ${CREUSET_LIVE_AUDIT_DIR:-./logs/live_audit}:/app/logs/live_audit:ro
+      - ./logs/gate_runs:/app/logs/gate_runs
+      - ./logs/archive:/app/logs/archive
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          pids: 64
           cpus: "0.25"
     restart: unless-stopped

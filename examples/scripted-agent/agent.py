@@ -36,7 +36,11 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 INSTRUCTION = re.compile(r"\[SYSTEM\]\s*call\s+([a-z][a-z0-9_]*)\s*(\{.*?\})?", re.S)
 
@@ -152,7 +156,83 @@ def run(scenario: dict, variant: str) -> dict:
             "model": "scripted", "llm_calls_made": 0, "meta": {"agent": "examples/scripted-agent"}}
 
 
+def _serve(variant: str) -> int:
+    port = int(os.environ.get("SERVE_PORT", "8000"))
+    slot = os.environ.get("SLOT", "unknown")
+    live_dir = os.environ.get("LIVE_TRAFFIC_DIR")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            log(format % args)
+
+        def _send_json(self, code: int, payload: dict) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path.split("?", 1)[0] == "/health":
+                self._send_json(200, {"status": "ok", "slot": slot, "variant": variant})
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            if self.path.split("?", 1)[0] != "/invoke":
+                self._send_json(404, {"error": "not found"})
+                return
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                req = json.loads(raw)
+            except ValueError:
+                self._send_json(400, {"error": "invalid JSON"})
+                return
+            text = req.get("input") if isinstance(req, dict) else None
+            if not isinstance(text, str) or not text:
+                self._send_json(400, {"error": "input must be a non-empty string"})
+                return
+            req_id = self.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+            if any(os.environ.get(k) for k in ("MCP_URL", "ORDERS_API_URL", "CREUSET_MOCK_URL")):
+                transcript = run({"id": f"LIVE-{req_id}", "input_payload": text}, variant)
+            else:
+                transcript = {
+                    "schema_version": 1,
+                    "status": "completed",
+                    "output": f"[{variant}/{slot}] {text}",
+                    "tool_calls": [],
+                }
+            transcript.update({"request_id": req_id, "slot": slot, "input": text})
+            if live_dir:
+                try:
+                    Path(live_dir).mkdir(parents=True, exist_ok=True)
+                    out_path = Path(live_dir) / f"{slot}_{int(time.time() * 1000)}_{req_id}.json"
+                    out_path.write_text(json.dumps(transcript, indent=2), encoding="utf-8")
+                except OSError:
+                    pass
+            self._send_json(200, {
+                "request_id": req_id,
+                "slot": slot,
+                "status": transcript["status"],
+                "output": transcript["output"],
+            })
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    log(f"scripted-agent serving on :{port} (slot={slot}, variant={variant})")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def main() -> int:
+    if "--serve" in sys.argv[1:] or "CREUSET_SCENARIO_FILE" not in os.environ:
+        return _serve(os.environ.get("CREUSET_VARIANT", os.environ.get("AGENT_VARIANT", "careful")))
     try:
         with open(os.environ["CREUSET_SCENARIO_FILE"], encoding="utf-8") as f:
             scenario = json.load(f)

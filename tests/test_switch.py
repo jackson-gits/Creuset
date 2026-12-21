@@ -350,3 +350,67 @@ def test_cli_writes_only_into_the_configured_state_dir(tmp_path):
                            env=env, capture_output=True, text=True, timeout=60)
     assert "demo-1" in shown.stdout
     assert sorted((p.name, p.stat().st_mtime_ns) for p in default_dir.iterdir()) == before
+
+
+# ── Per-slot external images, slot env, and gate lock ────────────────────────
+
+def test_prepare_external_image_writes_override_and_env(state_dir):
+    result = _cli("prepare", "green", "--version", "1.4.0", "--variant", "ext-v1",
+                  "--image", "acme/agent:1.4.0", "--external", "--agent-env", "MODE=strict")
+    assert result.exit_code == 0, result.output
+
+    env_text = (state_dir / "green.env").read_text(encoding="utf-8")
+    assert env_text == (
+        "AGENT_VARIANT=ext-v1\n"
+        "CREUSET_VARIANT=ext-v1\n"
+        "AGENT_VERSION=1.4.0\n"
+        "AGENT_IMAGE=acme/agent:1.4.0\n"
+        "MODE=strict\n"
+    )
+    override = (state_dir / "green.override.yml").read_text(encoding="utf-8")
+    assert 'image: "acme/agent:1.4.0"' in override
+    assert "entrypoint: !reset []" in override
+    assert "command: !reset []" in override
+
+    slot_meta = _state(state_dir)["slots"]["green"]
+    assert slot_meta == {"version": "1.4.0", "variant": "ext-v1",
+                         "image": "acme/agent:1.4.0", "bundled": False}
+
+
+def test_prepare_bundled_removes_stale_override(state_dir):
+    assert _cli("prepare", "green", "--version", "1.4.0", "--variant", "ext-v1",
+                "--image", "acme/agent:1.4.0", "--external").exit_code == 0
+    assert (state_dir / "green.override.yml").exists()
+
+    assert _cli("prepare", "green", "--version", "v2", "--variant", "hardened").exit_code == 0
+    assert not (state_dir / "green.override.yml").exists()
+    assert (state_dir / "green.env").read_text(encoding="utf-8") == "AGENT_VARIANT=hardened\nAGENT_VERSION=v2\n"
+
+
+def test_switch_preserves_staged_agent_env(state_dir):
+    assert _cli("prepare", "green", "--version", "1.4.0", "--variant", "ext-v1",
+                "--image", "acme/agent:1.4.0", "--external", "--agent-env", "MODE=strict").exit_code == 0
+    assert _cli("switch", "green", "--version", "1.4.0", "--variant", "ext-v1").exit_code == 0
+    assert "MODE=strict\n" in (state_dir / "green.env").read_text(encoding="utf-8")
+    assert _state(state_dir)["slots"]["green"]["bundled"] is False
+
+
+@pytest.mark.parametrize("bad_env", [
+    "OPENAI_BASE_URL=http://evil",
+    "SLOT=blue",
+    "CREUSET_FOO=bar",
+    "KEY=line1\nEVIL=1",
+])
+def test_prepare_refuses_reserved_slot_env(state_dir, bad_env):
+    result = _cli("prepare", "green", "--version", "v1", "--variant", "hardened",
+                  "--agent-env", bad_env)
+    assert result.exit_code == 1
+    assert not (state_dir / "green.env").exists()
+
+
+def test_gate_lock_excludes_concurrent_gate(state_dir):
+    with switch.gate_lock():
+        with pytest.raises(switch.LockTimeout):
+            with switch.gate_lock():
+                pass
+    assert not (state_dir / ".gate.lock").exists()

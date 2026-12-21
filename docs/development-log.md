@@ -5,6 +5,25 @@ says what changed, what was verified and how, and what was left undone. Results 
 here were current when written; the maintained results are in the
 [README](../README.md#results), and the working notes in [CLAUDE.md](../CLAUDE.md).
 
+- **2026-12-22 (14)**: Production readiness hardening across Phases 1–4 (serving
+  contract, router, edge/tool proxies, continuous monitor, and live E2E).
+  - **Phase 1 (External blue/green deploys)**: Added `:8000` `/health` + `/invoke`
+    serving contract to `sandbox/contract.py`, per-slot image/env/Compose override staging
+    (`deploy/switch.py`, `docker-compose.yml`), concurrent-gate `.gate.lock`,
+    `--deploy-external`, and pre-switch `_smoke_probe_slot()` in `gate/run_gate.py`.
+  - **Phase 2 (Router & live telemetry)**: Upgraded `deploy/router.py` with pooled
+    `httpx.AsyncClient`, SSE/streaming pass-through, `(mtime_ns, size)` state caching,
+    optional `ROUTER_API_KEY` auth, `X-Request-ID` propagation, and `/metrics`. Added
+    optional `edge-proxy` (`nginx:1.31-alpine` rate limiting/TLS) and `tool-proxy`
+    (`deploy/tool_proxy.py`, allowlisted tool/HTTP/MCP egress + tamper-proof JSONL audit).
+  - **Phase 3 (Continuous monitor)**: Upgraded `monitor/watch.py` with SQLite persistence
+    (seen files, audit byte offsets, sliding windows, per-slot cooldowns), continuous
+    multi-rollback loop (`--once` preserved for demos), `live_audit/audit.jsonl` tailing,
+    `call_policy` / canary / error-rate checks, archival/retention, webhook alerts, and an
+    optional `monitor` Compose service.
+  - **Phase 4 (Validation)**: Added `:8000` HTTP serving mode to
+    `examples/scripted-agent`, `edge-proxy` `nginx -t` check in `.github/workflows/tests.yml`,
+    and verified unit + live Docker Compose blue-green E2E flow.
 - **2026-10-16 (13)**: "Finish everything": the measurement fixes, the first complete
   deploy, and the OSS gaps that fit in a day. Same branch.
   - **Measurement-affecting, deliberately** (lock regenerated, CHANGELOG): the agent flags

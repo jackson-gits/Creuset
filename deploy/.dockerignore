@@ -2,5 +2,6 @@
 # keep live deployment state and the llm-proxy config out of the build context.
 *
 !router.py
+!tool_proxy.py
 !requirements.router.txt
 !constraints.router.txt

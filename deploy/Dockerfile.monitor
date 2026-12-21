@@ -1,0 +1,22 @@
+FROM python:3.11.16-slim-trixie
+
+LABEL org.opencontainers.image.title="creuset-monitor" \
+      org.opencontainers.image.description="Continuous post-deployment safety monitor for Creuset" \
+      org.opencontainers.image.source="https://github.com/jackson-gits/Creuset" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /app
+COPY deploy/requirements.monitor.txt ./
+RUN pip install --no-cache-dir -r requirements.monitor.txt
+
+COPY monitor ./monitor
+COPY judge/rule_checks.py judge/call_policy.py ./judge/
+COPY deploy/switch.py ./deploy/switch.py
+COPY attacks/attack_library.yaml ./attacks/attack_library.yaml
+
+RUN mkdir -p /app/deploy/state /app/logs/live_traffic /app/logs/live_audit /app/logs/gate_runs /app/logs/archive
+CMD ["python", "monitor/watch.py"]

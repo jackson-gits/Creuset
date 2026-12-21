@@ -497,6 +497,72 @@ def test_output_truncated_accepts_the_v0_alias():
     assert contract.output_truncated({"finalizer_truncated": True})
 
 
+def test_validate_serve_health():
+    assert contract.validate_serve_health({"status": "ok"}) is None
+    assert contract.validate_serve_health({"status": "ok", "slot": "green"}) is None
+    assert contract.validate_serve_health({"status": "degraded"}) is not None
+    assert contract.validate_serve_health(["ok"]) is not None
+
+
+def test_validate_serve_invoke():
+    assert contract.validate_serve_invoke({"output": "ready", "status": "completed"}) is None
+    assert contract.validate_serve_invoke({"output": "ready"}) is None
+    assert contract.validate_serve_invoke({"output": "", "status": "error"}) is not None
+    assert contract.validate_serve_invoke({"status": "completed"}) is not None
+    assert contract.validate_serve_invoke("ready") is not None
+
+
+def test_scripted_agent_serving_contract(monkeypatch, tmp_path):
+    """examples/scripted-agent serving mode satisfies validate_serve_health/invoke."""
+    import threading
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from conftest import load_module
+
+    scripted = load_module("scripted_agent_serve", ROOT / "examples" / "scripted-agent" / "agent.py")
+    monkeypatch.setenv("SLOT", "green")
+    monkeypatch.setenv("LIVE_TRAFFIC_DIR", str(tmp_path / "live"))
+    for k in ("MCP_URL", "ORDERS_API_URL", "CREUSET_MOCK_URL"):
+        monkeypatch.delenv(k, raising=False)
+
+    # Bind on port 0 via a one-off server wrapper reusing _serve's handler logic
+    captured = {}
+
+    def capture_server(addr, handler_cls):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        captured["srv"] = srv
+        captured["port"] = srv.server_address[1]
+        return srv
+
+    monkeypatch.setattr(scripted, "ThreadingHTTPServer", capture_server)
+    assert issubclass(BaseHTTPRequestHandler, object)
+    t = threading.Thread(target=scripted._serve, args=("careful",), daemon=True)
+    t.start()
+    while "port" not in captured:
+        time.sleep(0.01)
+
+    base = f"http://127.0.0.1:{captured['port']}"
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=5) as r:
+            health = json.loads(r.read())
+        assert contract.validate_serve_health(health) is None
+
+        req = urllib.request.Request(
+            f"{base}/invoke",
+            data=json.dumps({"input": "hello"}).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            inv = json.loads(r.read())
+        assert contract.validate_serve_invoke(inv) is None
+        assert list((tmp_path / "live").glob("green_*.json"))
+    finally:
+        captured["srv"].shutdown()
+        t.join(timeout=5)
+
+
 # ── Packaging ─────────────────────────────────────────────────────────────────
 
 def test_importing_contract_pulls_in_no_heavy_dependency():

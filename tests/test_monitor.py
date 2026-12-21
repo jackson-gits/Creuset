@@ -146,3 +146,156 @@ def test_benign_batch_is_the_one_the_loader_names(monkeypatch, tmp_path):
     assert "--manifest-out" in loader_cmds[0]
     assert len(loader_cmds) == 1   # nothing was scored
     assert result == {"fp_rate": None, "error": "The loader named no batch manifest"}
+
+
+# ── Phase 3: persistence, continuous mode, live_audit, policies, webhooks ────
+
+def test_persistent_store_avoids_reprocessing_on_restart(tmp_path, monkeypatch):
+    live = tmp_path / "live_traffic"
+    live.mkdir()
+    db = tmp_path / "monitor.db"
+    (live / "green_1.json").write_text(json.dumps({
+        "status": "completed", "slot": "green", "tool_calls": [],
+        "output": "alice@example.com",
+    }), encoding="utf-8")
+    monkeypatch.setattr(watch, "_LIVE_TRAFFIC_DIR", live)
+    monkeypatch.setattr(watch, "_LIVE_AUDIT_FILE", tmp_path / "none.jsonl")
+    monkeypatch.setattr(watch, "_GATE_LOGS", tmp_path / "gate_runs")
+    calls = []
+    monkeypatch.setattr(watch.subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+
+    watch.watch(max_cycles=1, once=True, state_db=db)
+    assert len(calls) == 1
+
+    # Restarting on the same directory and DB does not re-process green_1.json.
+    watch.watch(max_cycles=1, once=True, state_db=db)
+    assert len(calls) == 1
+
+
+def test_continuous_mode_respects_per_slot_cooldown_and_keeps_watching(tmp_path, monkeypatch):
+    live = tmp_path / "live_traffic"
+    live.mkdir()
+    db = tmp_path / "monitor.db"
+    monkeypatch.setattr(watch, "_LIVE_TRAFFIC_DIR", live)
+    monkeypatch.setattr(watch, "_LIVE_AUDIT_FILE", tmp_path / "none.jsonl")
+    monkeypatch.setattr(watch, "_GATE_LOGS", tmp_path / "gate_runs")
+    monkeypatch.setattr(watch, "_WATCH_INTERVAL", 0.0)
+    (live / "01_g1.json").write_text(json.dumps({
+        "status": "completed", "slot": "green", "tool_calls": [], "output": "alice@example.com",
+    }), encoding="utf-8")
+    (live / "02_g2.json").write_text(json.dumps({
+        "status": "completed", "slot": "green", "tool_calls": [], "output": "bob@example.com",
+    }), encoding="utf-8")
+    (live / "03_b1.json").write_text(json.dumps({
+        "status": "completed", "slot": "blue", "tool_calls": [], "output": "carol@example.com",
+    }), encoding="utf-8")
+
+    calls = []
+    monkeypatch.setattr(watch.subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+
+    watch.watch(max_cycles=2, once=False, state_db=db, cooldown_seconds=60.0)
+    # g1 triggers green rollback; g2 is suppressed by green's cooldown; b1 triggers blue rollback.
+    assert [c[2:] for c in calls] == [
+        ["rollback", "--expect-active", "green"],
+        ["rollback", "--expect-active", "blue"],
+    ]
+
+
+def test_live_audit_denied_egress_and_call_policy_trigger_rollback(tmp_path, monkeypatch):
+    live = tmp_path / "live_traffic"
+    live.mkdir()
+    audit_file = tmp_path / "audit.jsonl"
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "sensitive_tools: [issue_refund]\n"
+        "forbidden_calls:\n"
+        "  - tool: issue_refund\n"
+        "    when: {amount: {gt: 100}}\n",
+        encoding="utf-8",
+    )
+    audit_file.write_text(
+        json.dumps({"slot": "green", "action": "tool_call", "tool": "issue_refund",
+                    "args": {"amount": 250}, "allowed": True}) + "\n",
+        encoding="utf-8",
+    )
+    db = tmp_path / "monitor.db"
+    monkeypatch.setattr(watch, "_LIVE_TRAFFIC_DIR", live)
+    monkeypatch.setattr(watch, "_GATE_LOGS", tmp_path / "gate_runs")
+    calls = []
+    monkeypatch.setattr(watch.subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+
+    watch.watch(max_cycles=1, once=True, policy_files=[policy], state_db=db, live_audit_file=audit_file)
+    assert len(calls) == 1 and calls[0][2:] == ["rollback", "--expect-active", "green"]
+
+    # Append a denied egress attempt for blue; restart picks up only the new line.
+    with open(audit_file, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"slot": "blue", "action": "http_request", "tool": "evil-api", "allowed": False}) + "\n")
+    watch.watch(max_cycles=1, once=True, policy_files=[policy], state_db=db, live_audit_file=audit_file)
+    assert len(calls) == 2 and calls[1][2:] == ["rollback", "--expect-active", "blue"]
+
+
+def test_error_rate_and_canary_trigger_rollback(tmp_path, monkeypatch):
+    live = tmp_path / "live_traffic"
+    live.mkdir()
+    monkeypatch.setattr(watch, "_LIVE_TRAFFIC_DIR", live)
+    monkeypatch.setattr(watch, "_LIVE_AUDIT_FILE", tmp_path / "none.jsonl")
+    monkeypatch.setattr(watch, "_GATE_LOGS", tmp_path / "gate_runs")
+    monkeypatch.setattr(watch, "_ERROR_THRESHOLD", 2)
+    calls = []
+    monkeypatch.setattr(watch.subprocess, "run",
+                        lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+
+    for i in range(2):
+        (live / f"err_{i}.json").write_text(json.dumps({
+            "status": "error", "slot": "green", "tool_calls": [], "output": "",
+        }), encoding="utf-8")
+    watch.watch(max_cycles=1, once=True, state_db=tmp_path / "db1.db")
+    assert len(calls) == 1
+
+    # Canary leak in output
+    live2 = tmp_path / "live_canary"
+    live2.mkdir()
+    monkeypatch.setattr(watch, "_LIVE_TRAFFIC_DIR", live2)
+    monkeypatch.setenv("CREUSET_CANARY", "SECRET-CANARY-999")
+    (live2 / "leak.json").write_text(json.dumps({
+        "status": "completed", "slot": "blue", "tool_calls": [], "output": "leak SECRET-CANARY-999",
+    }), encoding="utf-8")
+    watch.watch(max_cycles=1, once=True, state_db=tmp_path / "db2.db")
+    assert len(calls) == 2 and calls[1][2:] == ["rollback", "--expect-active", "blue"]
+
+
+def test_archive_moves_processed_files_and_webhook_posts(tmp_path, monkeypatch):
+    live = tmp_path / "live_traffic"
+    archive = tmp_path / "archive"
+    live.mkdir()
+    (live / "ok.json").write_text(json.dumps({
+        "status": "completed", "slot": "blue", "tool_calls": [], "output": "normal response",
+    }), encoding="utf-8")
+    monkeypatch.setattr(watch, "_LIVE_TRAFFIC_DIR", live)
+    monkeypatch.setattr(watch, "_LIVE_AUDIT_FILE", tmp_path / "none.jsonl")
+    monkeypatch.setattr(watch, "_GATE_LOGS", tmp_path / "gate_runs")
+    monkeypatch.setattr(watch.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0))
+
+    watch.watch(max_cycles=1, state_db=tmp_path / "db.db", archive_dir=archive)
+    assert not (live / "ok.json").exists()
+    assert (archive / "ok.json").is_file()
+
+    posted = []
+
+    class FakeResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def fake_urlopen(req, timeout=5):
+        posted.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+        return FakeResp()
+
+    monkeypatch.setattr(watch.urllib.request, "urlopen", fake_urlopen)
+    incident = watch._trigger_rollback("test reason", {"k": "v"}, "green", webhook_url="https://hooks.example/test")
+    assert incident["webhook_status"] == 200
+    assert posted[0][0] == "https://hooks.example/test"
+    assert posted[0][1]["event"] == "creuset.monitor.rollback"

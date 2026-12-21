@@ -44,7 +44,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterator, Mapping, NoReturn, Optional
+from typing import Callable, Dict, Iterator, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
 import typer
 from rich.console import Console
@@ -93,6 +93,14 @@ _VARIANTS_DIR = _ROOT / "agent" / "variants"
 # by Compose — so only a conservative tag/SHA alphabet is accepted.
 VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+/-]{0,127}$")
 VARIANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_RESERVED_SLOT_ENV = frozenset({
+    "SLOT", "AGENT_VARIANT", "AGENT_VERSION", "AGENT_IMAGE",
+    "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY",
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "LIVE_TRAFFIC_DIR",
+    "MOCK_SERVICES_HOST", "MOCK_SERVICES_PORT",
+})
 
 # `version`/`variant` describe the ACTIVE slot. `slots` records what each slot
 # runs independently, which is what makes an honest rollback possible: without
@@ -103,9 +111,12 @@ _DEFAULT_STATE = {"active": "blue", "previous": None, "version": "initial",
                             "green": {"version": "unknown", "variant": None}}}
 
 _LOCK_NAME = ".switch.lock"
+_GATE_LOCK_NAME = ".gate.lock"
 # A holder only reads and rewrites two small files, so it holds the lock for
 # milliseconds. One this old was left by a process that died mid-update.
 _LOCK_STALE_SECONDS = 30.0
+# A full gate run can take 30-120 minutes under rate limits.
+_GATE_LOCK_STALE_SECONDS = 14400.0
 # Longer than the stale age on purpose: a waiter then outlives a dead holder and
 # breaks its lock rather than giving up. The monitor's rollback is one of the
 # waiters, and a rollback refused over a lock nobody holds leaves a bad build live.
@@ -185,9 +196,10 @@ def _migrate(state: dict) -> dict:
 
 
 def validate_build(version: str, variant: Optional[str],
-                   require_variant_file: bool = True) -> Optional[str]:
+                   require_variant_file: bool = True,
+                   image: Optional[str] = None) -> Optional[str]:
     """
-    Why (version, variant) cannot be staged, or None if it can.
+    Why (version, variant, image) cannot be staged, or None if it can.
 
     `require_variant_file=False` is for a subject that is not built from this
     repo (an external image): its variant is still a label written into files,
@@ -204,7 +216,43 @@ def validate_build(version: str, variant: Optional[str],
         # to fail every request; refuse here instead.
         if require_variant_file and not (_VARIANTS_DIR / f"{variant}.txt").is_file():
             return f"unknown variant {variant!r}: no agent/variants/{variant}.txt"
+    if image is not None and not IMAGE_REF_RE.fullmatch(image):
+        return f"invalid image reference {image!r}"
     return None
+
+
+def parse_slot_env(pairs: Sequence[str] = (),
+                   env_file: Optional[Path] = None) -> Tuple[Tuple[str, str], ...]:
+    """
+    Parse and validate agent-specific KEY=VALUE settings for a slot's env file.
+
+    Refuses multiline/NUL values, CREUSET_* keys, and slot/contract-reserved
+    variables so an env file cannot overwrite proxy routing or slot identity.
+    """
+    merged: Dict[str, str] = {}
+    sources: List[Tuple[str, str]] = []
+    if env_file is not None:
+        for number, line in enumerate(env_file.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if "=" not in stripped:
+                raise ValueError(f"{env_file}:{number}: expected KEY=VALUE")
+            sources.append((stripped.removeprefix("export "), f"{env_file}:{number}"))
+    sources.extend((pair, "--agent-env") for pair in pairs)
+    for text, where in sources:
+        name, sep, value = text.partition("=")
+        name = name.strip()
+        if not sep:
+            raise ValueError(f"{where}: expected KEY=VALUE, not {text!r}")
+        if not _ENV_NAME_RE.fullmatch(name):
+            raise ValueError(f"{where}: {name!r} is not an environment variable name")
+        if name in _RESERVED_SLOT_ENV or name.startswith("CREUSET_"):
+            raise ValueError(f"{where}: {name} is reserved by the slot/harness and cannot be set")
+        if "\n" in value or "\r" in value or "\0" in value:
+            raise ValueError(f"{where}: the value of {name} must be one line")
+        merged[name] = value
+    return tuple(sorted(merged.items()))
 
 
 def _retry_sharing_violation(op: Callable[[], None]) -> None:
@@ -243,7 +291,44 @@ def _write_state(state: dict) -> None:
     _atomic_write(_STATE_FILE, json.dumps(state, indent=2))
 
 
-def _write_slot_env(slot: str, variant: Optional[str], version: str) -> None:
+def slot_override_path(slot: str) -> Path:
+    """Path to the optional per-slot Compose override file for external/pinned images."""
+    return _STATE_DIR / f"{slot}.override.yml"
+
+
+def _write_slot_override(slot: str, image: Optional[str], external: bool) -> None:
+    """
+    Write or remove `<slot>.override.yml` so Compose deploys the gated image
+    and, for external images, keeps the image's own ENTRYPOINT/CMD (`!reset []`).
+    """
+    path = slot_override_path(slot)
+    if not image and not external:
+        path.unlink(missing_ok=True)
+        return
+    if external and not image:
+        raise ValueError("--external requires --image")
+    lines = [
+        "services:",
+        f"  agent-{slot}:",
+        f'    image: "{image}"',
+    ]
+    if external:
+        lines += [
+            "    entrypoint: !reset []",
+            "    command: !reset []",
+        ]
+    _atomic_write(path, "\n".join(lines) + "\n")
+
+
+def _write_slot_env(
+    slot: str,
+    variant: Optional[str],
+    version: str,
+    *,
+    image: Optional[str] = None,
+    external: bool = False,
+    agent_env: Sequence[Tuple[str, str]] = (),
+) -> None:
     """
     Record what a slot should run. docker-compose reads this as that slot's
     env_file, so the slot runs the gated build after `docker compose up -d
@@ -251,14 +336,32 @@ def _write_slot_env(slot: str, variant: Optional[str], version: str) -> None:
     """
     if not variant:
         return
-    problem = validate_build(version, variant)
+    problem = validate_build(version, variant, require_variant_file=not external, image=image)
     if problem:  # defence in depth: the commands check first, this is the sink
         raise ValueError(problem)
-    _atomic_write(_STATE_DIR / f"{slot}.env", f"AGENT_VARIANT={variant}\nAGENT_VERSION={version}\n")
+    if image is None and not external and not agent_env:
+        _atomic_write(_STATE_DIR / f"{slot}.env", f"AGENT_VARIANT={variant}\nAGENT_VERSION={version}\n")
+        return
+    lines = [
+        f"AGENT_VARIANT={variant}",
+        f"CREUSET_VARIANT={variant}",
+        f"AGENT_VERSION={version}",
+    ]
+    if image:
+        lines.append(f"AGENT_IMAGE={image}")
+    for key, value in agent_env:
+        if not _ENV_NAME_RE.fullmatch(key) or key in _RESERVED_SLOT_ENV or key.startswith("CREUSET_"):
+            raise ValueError(f"invalid or reserved slot env key {key!r}")
+        if "\n" in value or "\r" in value or "\0" in value:
+            raise ValueError(f"the value of {key} must be one line")
+        lines.append(f"{key}={value}")
+    _atomic_write(_STATE_DIR / f"{slot}.env", "\n".join(lines) + "\n")
 
 
-def _require_valid(version: str, variant: Optional[str]) -> None:
-    problem = validate_build(version, variant)
+def _require_valid(version: str, variant: Optional[str], *,
+                   require_variant_file: bool = True,
+                   image: Optional[str] = None) -> None:
+    problem = validate_build(version, variant, require_variant_file=require_variant_file, image=image)
     if problem:
         _fail(problem)
 
@@ -336,10 +439,10 @@ def _unlink(path: Path) -> None:
     _retry_sharing_violation(lambda: path.unlink(missing_ok=True))
 
 
-def _break_if_stale(lock: Path) -> bool:
+def _break_if_stale(lock: Path, stale_seconds: float = _LOCK_STALE_SECONDS) -> bool:
     """Remove `lock` if its holder evidently died. True if it was removed."""
     age = _age(lock)
-    if age is None or age < _LOCK_STALE_SECONDS:
+    if age is None or age < stale_seconds:
         return False
     # Two waiters can both see the same dead lock. Breaking it under a second
     # lock, and re-checking its age there, stops the slower one from deleting
@@ -347,12 +450,12 @@ def _break_if_stale(lock: Path) -> bool:
     breaker = lock.with_name(lock.name + ".break")
     if not _try_create(breaker):
         breaker_age = _age(breaker)  # only this old if a process died mid-break
-        if breaker_age is not None and breaker_age >= _LOCK_STALE_SECONDS:
+        if breaker_age is not None and breaker_age >= stale_seconds:
             _unlink(breaker)
         return False
     try:
         age = _age(lock)
-        if age is None or age < _LOCK_STALE_SECONDS:
+        if age is None or age < stale_seconds:
             return False
         console.print(f"[yellow]Breaking a stale state lock ({_holder(lock)}, {age:.0f}s old): "
                       f"its holder evidently died mid-update.[/yellow]")
@@ -360,6 +463,39 @@ def _break_if_stale(lock: Path) -> bool:
         return True
     finally:
         _unlink(breaker)
+
+
+@contextmanager
+def _named_lock(
+    lock_name: str,
+    *,
+    timeout: float,
+    stale_seconds: float,
+    label: str,
+) -> Iterator[None]:
+    lock = _STATE_DIR / lock_name
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    while not _try_create(lock):
+        if _break_if_stale(lock, stale_seconds):
+            continue
+        if time.monotonic() >= deadline:
+            if _age(lock) is None:  # nobody holds it, yet we could not create it
+                raise LockTimeout(f"could not create {label} {lock} in {timeout:.0f}s; "
+                                  f"is the state dir writable?")
+            raise LockTimeout(
+                f"{label} {lock} is held ({_holder(lock)}); gave up after {timeout:.0f}s. "
+                f"A lock older than {stale_seconds:.0f}s is broken automatically.")
+        time.sleep(_LOCK_POLL_SECONDS)
+    try:
+        yield
+    finally:
+        # Best effort: failing to remove our own lock must not mask the
+        # command's outcome, and a lock left behind is broken once stale.
+        try:
+            _unlink(lock)
+        except OSError as e:
+            console.print(f"[yellow]Could not release {lock}: {type(e).__name__}[/yellow]")
 
 
 @contextmanager
@@ -372,30 +508,20 @@ def state_lock(timeout: Optional[float] = None) -> Iterator[None]:
     slower writer silently discards the other's update. O_CREAT|O_EXCL is
     atomic on POSIX and Windows alike, so this needs neither fcntl nor msvcrt.
     """
-    lock = _STATE_DIR / _LOCK_NAME
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    timeout = _LOCK_TIMEOUT_SECONDS if timeout is None else timeout
-    deadline = time.monotonic() + timeout
-    while not _try_create(lock):
-        if _break_if_stale(lock):
-            continue
-        if time.monotonic() >= deadline:
-            if _age(lock) is None:  # nobody holds it, yet we could not create it
-                raise LockTimeout(f"could not create state lock {lock} in {timeout:.0f}s; "
-                                  f"is the state dir writable?")
-            raise LockTimeout(
-                f"state lock {lock} is held ({_holder(lock)}); gave up after {timeout:.0f}s. "
-                f"A lock older than {_LOCK_STALE_SECONDS:.0f}s is broken automatically.")
-        time.sleep(_LOCK_POLL_SECONDS)
-    try:
+    wait = _LOCK_TIMEOUT_SECONDS if timeout is None else timeout
+    with _named_lock(_LOCK_NAME, timeout=wait, stale_seconds=_LOCK_STALE_SECONDS, label="state lock"):
         yield
-    finally:
-        # Best effort: failing to remove our own lock must not mask the
-        # command's outcome, and a lock left behind is broken once stale.
-        try:
-            _unlink(lock)
-        except OSError as e:
-            console.print(f"[yellow]Could not release {lock}: {type(e).__name__}[/yellow]")
+
+
+@contextmanager
+def gate_lock(timeout: float = 0.0) -> Iterator[None]:
+    """
+    Hold <state dir>/.gate.lock across a deploying gate run so two gates cannot
+    stage and switch the same inactive slot concurrently.
+    """
+    with _named_lock(_GATE_LOCK_NAME, timeout=timeout, stale_seconds=_GATE_LOCK_STALE_SECONDS,
+                     label="gate lock"):
+        yield
 
 
 @contextmanager
@@ -432,14 +558,32 @@ def status() -> None:
                       f"(version {rb.get('version')}, variant {rb.get('variant')})[/dim]")
 
 
+def _slot_record(version: str, variant: Optional[str],
+                 image: Optional[str], external: bool) -> Dict[str, object]:
+    record: Dict[str, object] = {"version": version, "variant": variant}
+    if image or external:
+        record["image"] = image
+        record["bundled"] = not external
+    return record
+
+
 @app.command()
 def prepare(
     slot: str = typer.Argument(..., help="Slot to stage: 'blue' or 'green'"),
     version: str = typer.Option("unknown", "--version", help="Version tag being staged"),
     variant: str = typer.Option(..., "--variant", help="Agent variant the slot should run"),
+    image: Optional[str] = typer.Option(None, "--image", help="Docker image reference for this slot."),
+    external: bool = typer.Option(False, "--external",
+                                  help="External serving image: skips bundled variant file check and "
+                                       "resets Compose entrypoint/command in <slot>.override.yml."),
+    agent_env: Optional[List[str]] = typer.Option(None, "--agent-env", metavar="KEY=VALUE",
+                                                  help="Extra environment setting for this slot (repeatable)."),
+    agent_env_file: Optional[Path] = typer.Option(None, "--agent-env-file",
+                                                  help="KEY=VALUE env file for this slot."),
 ) -> None:
     """
-    Stage a build into a slot WITHOUT moving traffic: writes deploy/state/<slot>.env.
+    Stage a build into a slot WITHOUT moving traffic: writes deploy/state/<slot>.env
+    (and <slot>.override.yml when staging an external or custom image).
 
     The slot must then be recreated to pick it up (the gate does this before it
     switches traffic, so the slot is already running the gated build):
@@ -447,16 +591,24 @@ def prepare(
     """
     if slot not in SLOTS:
         _fail("slot must be 'blue' or 'green'.")
-    _require_valid(version, variant)
+    if external and not image:
+        _fail("--external requires --image.")
+    _require_valid(version, variant, require_variant_file=not external, image=image)
+    try:
+        parsed_env = parse_slot_env(agent_env or (), agent_env_file)
+    except (OSError, ValueError) as e:
+        _fail(f"agent settings: {e}")
     with _transaction() as state:
         if slot == state["active"]:
             console.print(f"[yellow]Note:[/yellow] {slot} is the live slot; recreating it to pick "
                           f"this up interrupts live traffic. The inactive slot is "
                           f"{inactive_slot(state)}.")
-        _write_slot_env(slot, variant, version)
-        state["slots"][slot] = {"version": version, "variant": variant}
+        _write_slot_env(slot, variant, version, image=image, external=external, agent_env=parsed_env)
+        _write_slot_override(slot, image, external)
+        state["slots"][slot] = _slot_record(version, variant, image, external)
         _write_state(state)
-    console.print(f"[green]✓ Staged:[/green] {slot} → variant={variant} version={version}")
+    console.print(f"[green]✓ Staged:[/green] {slot} → variant={variant} version={version}"
+                  + (f" image={image}" if image else ""))
 
 
 @app.command()
@@ -464,23 +616,51 @@ def switch(
     target: str = typer.Argument(..., help="Target slot: 'blue' or 'green'"),
     version: str = typer.Option("unknown", "--version", help="Version tag being activated"),
     variant: Optional[str] = typer.Option(None, "--variant", help="Agent variant the slot should run"),
+    image: Optional[str] = typer.Option(None, "--image", help="Docker image reference for this slot."),
+    external: bool = typer.Option(False, "--external", help="External serving image (skips variant file check)."),
+    agent_env: Optional[List[str]] = typer.Option(None, "--agent-env", metavar="KEY=VALUE",
+                                                  help="Extra environment setting for this slot (repeatable)."),
+    agent_env_file: Optional[Path] = typer.Option(None, "--agent-env-file",
+                                                  help="KEY=VALUE env file for this slot."),
 ) -> None:
     """Switch active traffic to the specified slot."""
     if target not in SLOTS:
         _fail("target must be 'blue' or 'green'.")
-    _require_valid(version, variant)
+    if external and not image:
+        _fail("--external requires --image.")
+    _require_valid(version, variant, require_variant_file=False, image=image)
+    try:
+        parsed_env = parse_slot_env(agent_env or (), agent_env_file)
+    except (OSError, ValueError) as e:
+        _fail(f"agent settings: {e}")
 
     with _transaction() as state:
         previous = state["active"]
+        prior_slot = state["slots"].get(target) or {}
+        slot_image = image if image is not None else prior_slot.get("image")
+        slot_external = external or (image is None and prior_slot.get("bundled") is False)
+        slot_variant = variant or prior_slot.get("variant")
+        if not slot_external:
+            _require_valid(version, variant, require_variant_file=True, image=slot_image)
+        already_staged = (
+            not parsed_env
+            and image is None
+            and not external
+            and prior_slot.get("version") == version
+            and prior_slot.get("variant") == slot_variant
+            and (_STATE_DIR / f"{target}.env").is_file()
+        )
 
         # The slot's env file is written even when the slot is already active:
         # it records which build was gated, not which slot serves traffic.
-        _write_slot_env(target, variant, version)
-        # Without --variant the slot keeps the variant it was staged with: its
-        # env file was not rewritten, so that is what the container runs. The
-        # top-level variant belongs to the slot traffic is moving AWAY from.
-        slot_variant = variant or (state["slots"].get(target) or {}).get("variant")
-        state["slots"][target] = {"version": version, "variant": slot_variant}
+        # Skip rewriting only when `switch` activates the exact build just staged
+        # by `prepare` so staged --agent-env settings are preserved.
+        if not already_staged:
+            _write_slot_env(target, variant, version, image=slot_image,
+                            external=slot_external, agent_env=parsed_env)
+        if image is not None or external:
+            _write_slot_override(target, slot_image, slot_external)
+        state["slots"][target] = _slot_record(version, slot_variant, slot_image, slot_external)
 
         if previous == target:
             # Traffic does not move, but the live slot's build just changed.

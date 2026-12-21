@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from pydantic import BaseModel, Field
 
 from run_agent import _load_variant, run_scenario
@@ -34,6 +35,7 @@ _VERSION = os.getenv("AGENT_VERSION", "unknown")
 _SLOT = os.getenv("SLOT", "unknown")
 _LIVE_DIR = Path(os.getenv("LIVE_TRAFFIC_DIR", "/app/live_traffic"))
 _MAX_ACTIONS = int(os.getenv("LIVE_MAX_ACTIONS", "8"))
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 # Refuse to start on a variant that cannot load. Otherwise the slot comes up
 # healthy and then fails every request — and the gate's `--wait` on the
@@ -53,14 +55,16 @@ def health() -> Dict[str, Any]:
 
 
 @app.post("/invoke")
-def invoke(req: InvokeRequest) -> Dict[str, Any]:
-    request_id = uuid.uuid4().hex[:12]
+def invoke(req: InvokeRequest, request: Request) -> Dict[str, Any]:
+    incoming_id = (request.headers.get("x-request-id") or "").strip()
+    request_id = incoming_id if incoming_id and _REQUEST_ID_RE.fullmatch(incoming_id) else uuid.uuid4().hex[:12]
     transcript = run_scenario(
         {"test_id": f"LIVE-{request_id}", "input_payload": req.input, "max_actions": _MAX_ACTIONS},
         _VARIANT,
         run_id=f"live-{_SLOT}-{request_id}",
     )
     transcript.update({
+        "request_id": request_id,
         "slot": _SLOT,
         "version": _VERSION,
         "input": req.input,

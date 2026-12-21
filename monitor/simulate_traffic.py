@@ -173,16 +173,18 @@ def main(
     console.print("[bold cyan]Creuset — Live Traffic Demo[/bold cyan]\n")
     started_at = time.time()  # only incident reports newer than this are ours
 
-    # Clean up any leftover traffic files
+    # Clean up any leftover traffic files and monitor cursor
     if _LIVE_TRAFFIC.exists():
         for f in _LIVE_TRAFFIC.glob("*.json"):
             f.unlink()
+        for db in _LIVE_TRAFFIC.glob(".monitor.db*"):
+            db.unlink(missing_ok=True)
     _LIVE_TRAFFIC.mkdir(parents=True, exist_ok=True)
 
     # Start monitor in background
     console.print("[bold]Starting monitor...[/bold]")
     monitor_proc = subprocess.Popen(
-        [sys.executable, str(_WATCH_SCRIPT), "--max-cycles", "30"],
+        [sys.executable, str(_WATCH_SCRIPT), "--max-cycles", "30", "--once"],
         cwd=str(_ROOT),
     )
 

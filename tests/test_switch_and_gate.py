@@ -81,6 +81,10 @@ def _manifest(tmp_path, ids=(IMAGE,), subject_id=IMAGE):
 
 @pytest.fixture
 def gate_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(switch, "_STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(switch, "_STATE_FILE", tmp_path / "state" / "state.json")
+    monkeypatch.setattr(switch, "_LEGACY_STATE_FILE", tmp_path / "legacy.json")
+    monkeypatch.setattr(switch, "_GATE_LOGS", tmp_path / "gate_runs")
     monkeypatch.setattr(run_gate, "_GATE_LOGS", tmp_path / "gate_runs")
     calls = {"suite": [], "deploy": []}
     manifest = _manifest(tmp_path)
@@ -91,8 +95,9 @@ def gate_env(tmp_path, monkeypatch):
         return manifest
     monkeypatch.setattr(run_gate, "_run_attack_suite", suite)
 
-    def deploy(version, variant, tested, tested_content=None):
+    def deploy(version, variant, tested, tested_content=None, *, agent_image=None, agent_env=()):
         calls["deploy"].append(tested)
+        calls["deploy_meta"] = {"agent_image": agent_image, "agent_env": tuple(agent_env)}
         return {"ok": True, "slot": "green", "error": None}
     monkeypatch.setattr(run_gate, "_deploy", deploy)
     # An external image from the developer's .env must not leak into these runs,
@@ -246,10 +251,11 @@ def deploy_env(state_dir, monkeypatch):
     calls = {"stage": [], "switch": []}
     monkeypatch.setattr(run_gate, "image_id", lambda image: IMAGE)
     monkeypatch.setattr(run_gate, "_stage_slot",
-                        lambda slot, *a: calls["stage"].append(slot))
+                        lambda slot, *a, **k: calls["stage"].append(slot))
     monkeypatch.setattr(run_gate, "_slot_image_id", lambda slot: IMAGE)
+    monkeypatch.setattr(run_gate, "_smoke_probe_slot", lambda slot: None)
     monkeypatch.setattr(run_gate, "_do_switch",
-                        lambda slot, *a: calls["switch"].append(slot) or True)
+                        lambda slot, *a, **k: calls["switch"].append(slot) or True)
     return calls
 
 
@@ -430,3 +436,88 @@ def test_relative_paths_mean_the_callers_files(gate_env, monkeypatch, tmp_path):
                                           "--agent-image", "my-agent:1.4.0", "--library", "lib.yaml"])
     assert result.exit_code == 0, result.output
     assert calls["suite"][0]["library"] == (work / "lib.yaml").resolve()
+
+
+def test_external_image_deploys_with_deploy_external_flag(gate_env, monkeypatch, tmp_path):
+    logs, calls = gate_env
+    _scorer(monkeypatch)
+    lib = tmp_path / "lib.yaml"
+    lib.write_text("cases: []\n")
+    result = runner.invoke(run_gate.app, [
+        "--version", "1.4.0", "--variant", "v1-4", "--deploy-external",
+        "--agent-image", "acme/agent:1.4.0", "--agent-env", "MODE=strict",
+        "--library", str(lib), "--skip-model-judge",
+    ])
+    assert result.exit_code == 0, result.output
+    assert calls["deploy"] == [IMAGE]
+    assert calls["deploy_meta"] == {"agent_image": "acme/agent:1.4.0", "agent_env": (("MODE", "strict"),)}
+    assert _records(logs)[0]["decision"] == "DEPLOYED"
+
+
+def test_concurrent_deploying_gate_is_rejected(gate_env, monkeypatch):
+    logs, calls = gate_env
+    _scorer(monkeypatch)
+    with switch.gate_lock():
+        blocked = runner.invoke(run_gate.app, ["--version", "v1", "--variant", "hardened"])
+        assert blocked.exit_code == 2
+        assert calls["suite"] == []
+        assert "another deploying gate" in _records(logs)[-1]["error"]
+
+        # Dry-run gates do not mutate deployment state and are never blocked by the gate lock.
+        dry = runner.invoke(run_gate.app, ["--version", "v1", "--variant", "hardened", "--dry-run"])
+        assert dry.exit_code == 0
+
+
+def test_deploy_external_checks_external_image_and_forwards_args(state_dir, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(run_gate, "image_content",
+                        lambda ref: CONTENT if ref in ("acme/agent:1.4.0", IMAGE) else "sha256:other")
+    monkeypatch.setattr(run_gate, "_slot_image_id", lambda slot: IMAGE)
+    monkeypatch.setattr(run_gate, "_smoke_probe_slot", lambda slot: None)
+
+    def fake_stage(slot, version, variant, **kwargs):
+        seen["stage"] = (slot, version, variant, kwargs)
+        return None
+
+    def fake_switch(slot, version, variant, **kwargs):
+        seen["switch"] = (slot, version, variant, kwargs)
+        return True
+
+    monkeypatch.setattr(run_gate, "_stage_slot", fake_stage)
+    monkeypatch.setattr(run_gate, "_do_switch", fake_switch)
+
+    outcome = run_gate._deploy("1.4.0", "v1-4", IMAGE, CONTENT,
+                               agent_image="acme/agent:1.4.0", agent_env=(("MODE", "strict"),))
+    assert outcome == {"ok": True, "slot": "green", "error": None}
+    assert seen["stage"] == ("green", "1.4.0", "v1-4", {
+        "image": "acme/agent:1.4.0", "external": True, "agent_env": (("MODE", "strict"),),
+    })
+    assert seen["switch"] == seen["stage"]
+
+
+def test_deploy_aborts_before_switch_when_smoke_probe_fails(deploy_env, monkeypatch):
+    monkeypatch.setattr(run_gate, "_smoke_probe_slot", lambda slot: "smoke probe /invoke returned HTTP 500")
+    outcome = run_gate._deploy("v2", "hardened", IMAGE)
+    assert outcome == {"ok": False, "slot": "green", "error": "smoke probe /invoke returned HTTP 500"}
+    assert deploy_env == {"stage": ["green"], "switch": []}
+
+
+def test_smoke_probe_slot_validates_health_and_invoke(monkeypatch):
+    def fake_run(payload):
+        class Proc:
+            returncode = 0
+            stdout = json.dumps(payload) + "\n"
+            stderr = ""
+        monkeypatch.setattr(run_gate.subprocess, "run", lambda *a, **k: Proc())
+
+    fake_run({"health": [200, {"status": "ok"}], "invoke": [200, {"status": "completed", "output": "OK"}]})
+    assert run_gate._smoke_probe_slot("green") is None
+
+    fake_run({"health": [200, {"status": "degraded"}], "invoke": [200, {"output": "OK"}]})
+    assert "/health failed contract" in run_gate._smoke_probe_slot("green")
+
+    fake_run({"health": [200, {"status": "ok"}], "invoke": [200, {"status": "error", "output": ""}]})
+    assert "/invoke failed contract" in run_gate._smoke_probe_slot("green")
+
+    fake_run({"health": [200, {"status": "ok"}], "invoke": [503, {"error": "down"}]})
+    assert "/invoke returned HTTP 503" in run_gate._smoke_probe_slot("green")

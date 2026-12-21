@@ -1,0 +1,49 @@
+#!/bin/sh
+# Defaults and validation for Creuset's optional edge-proxy (TLS + rate limiting).
+
+_fail() {
+    printf 'refusing to start edge-proxy: %s\n' "$1" >&2
+    exit 1
+}
+
+EDGE_RATE_LIMIT="${EDGE_RATE_LIMIT:-30r/s}"
+EDGE_BURST="${EDGE_BURST:-60}"
+EDGE_MAX_BODY="${EDGE_MAX_BODY:-2m}"
+EDGE_UPSTREAM="${EDGE_UPSTREAM:-router:8080}"
+EDGE_RESOLVER="${EDGE_RESOLVER:-127.0.0.11}"
+EDGE_TLS_ENABLED="${EDGE_TLS_ENABLED:-0}"
+EDGE_TLS_CERT="${EDGE_TLS_CERT:-/etc/nginx/certs/tls.crt}"
+EDGE_TLS_KEY="${EDGE_TLS_KEY:-/etc/nginx/certs/tls.key}"
+
+case "$EDGE_RATE_LIMIT" in
+    *[!0-9r/sm]*|"") _fail "invalid EDGE_RATE_LIMIT '$EDGE_RATE_LIMIT'" ;;
+esac
+printf '%s' "$EDGE_RATE_LIMIT" | grep -Eq '^[1-9][0-9]*r/[sm]$' \
+    || _fail "EDGE_RATE_LIMIT must look like 30r/s or 120r/m, got '$EDGE_RATE_LIMIT'"
+
+printf '%s' "$EDGE_BURST" | grep -Eq '^[1-9][0-9]*$' \
+    || _fail "EDGE_BURST must be a positive integer, got '$EDGE_BURST'"
+
+printf '%s' "$EDGE_MAX_BODY" | grep -Eq '^[1-9][0-9]*[kmgKMG]?$' \
+    || _fail "EDGE_MAX_BODY must look like 2m, got '$EDGE_MAX_BODY'"
+
+printf '%s' "$EDGE_UPSTREAM" | grep -Eq '^[A-Za-z0-9._-]+:[0-9]+$' \
+    || _fail "EDGE_UPSTREAM must be host:port, got '$EDGE_UPSTREAM'"
+
+printf '%s' "$EDGE_RESOLVER" | grep -Eq '^[A-Za-z0-9.:-]+$' \
+    || _fail "EDGE_RESOLVER invalid '$EDGE_RESOLVER'"
+
+if [ "$EDGE_TLS_ENABLED" = "1" ]; then
+    [ -r "$EDGE_TLS_CERT" ] || _fail "EDGE_TLS_ENABLED=1 but cert '$EDGE_TLS_CERT' is missing"
+    [ -r "$EDGE_TLS_KEY" ]  || _fail "EDGE_TLS_ENABLED=1 but key '$EDGE_TLS_KEY' is missing"
+    EDGE_LISTEN_BLOCK="listen 443 ssl;
+    ssl_certificate $EDGE_TLS_CERT;
+    ssl_certificate_key $EDGE_TLS_KEY;
+    ssl_protocols TLSv1.2 TLSv1.3;"
+elif [ "$EDGE_TLS_ENABLED" = "0" ] || [ -z "$EDGE_TLS_ENABLED" ]; then
+    EDGE_LISTEN_BLOCK="listen 80;"
+else
+    _fail "EDGE_TLS_ENABLED must be 0 or 1, got '$EDGE_TLS_ENABLED'"
+fi
+
+export EDGE_RATE_LIMIT EDGE_BURST EDGE_MAX_BODY EDGE_UPSTREAM EDGE_RESOLVER EDGE_LISTEN_BLOCK

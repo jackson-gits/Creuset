@@ -23,6 +23,7 @@ agent/**                    text eol=lf
 sandbox/mock_services/**    text eol=lf
 examples/**                 text eol=lf
 deploy/router.py            text eol=lf
+deploy/tool_proxy.py        text eol=lf
 
 # Byte-exact fixtures compared by tests: identical on every platform.
 tests/snapshots/** text eol=lf

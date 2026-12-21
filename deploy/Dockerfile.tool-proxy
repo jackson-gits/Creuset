@@ -1,0 +1,21 @@
+FROM python:3.11.16-slim-trixie
+
+LABEL org.opencontainers.image.title="creuset-tool-proxy" \
+      org.opencontainers.image.description="Server-side tool-audit egress proxy for live blue/green slots" \
+      org.opencontainers.image.source="https://github.com/jackson-gits/Creuset" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /app
+COPY requirements.router.txt constraints.router.txt ./
+RUN pip install --no-cache-dir -r requirements.router.txt -c constraints.router.txt
+COPY tool_proxy.py .
+RUN useradd --uid 10003 --no-create-home --shell /usr/sbin/nologin toolproxy \
+    && mkdir -p /app/live_audit && chown toolproxy /app/live_audit
+USER toolproxy
+HEALTHCHECK --interval=5s --timeout=3s --retries=5 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)"]
+CMD ["python", "tool_proxy.py"]

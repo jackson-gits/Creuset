@@ -2,15 +2,22 @@
 
 ## Default: Python FastAPI router (`router.py`)
 
-The default router is a ~60-line Python FastAPI reverse proxy that reads
-`deploy/state/state.json` on every request to determine the active slot.
+The default router is a Python FastAPI reverse proxy that reads
+`deploy/state/state.json` (stat-cached) to determine the active slot and
+streams traffic over a shared connection pool to `http://agent-{active}:8000`.
 In the container that file arrives as `/app/state/state.json` (`STATE_FILE`),
 from `./deploy/state` bind-mounted read-only.
 
-**Advantages:**
-- Zero config reload on slot switch (reads the state file live)
-- No external dependencies beyond Python
+**Features:**
+- Zero config reload on slot switch (reads `state.json` stat-cached)
+- Shared pooled `httpx.AsyncClient` and full streaming pass-through (SSE-ready)
+- `X-Request-ID` correlation propagation, optional `ROUTER_API_KEY` Bearer/API-key auth, and `GET /metrics` (Prometheus text format)
 - Works locally without Docker
+
+**Optional production edge & live-tool profiles (`docker-compose.yml`):**
+- `docker compose --profile edge up -d` starts `edge-proxy` (`nginx:1.31-alpine` with rate limiting and optional TLS via `EDGE_TLS_ENABLED=1`) in front of `router`.
+- `docker compose --profile live-tools up -d` starts `tool-proxy` (`deploy/tool_proxy.py`), an allowlisted tool/HTTP/MCP egress gateway writing tamper-proof server-side audit entries to `logs/live_audit/audit.jsonl`.
+- `docker compose --profile monitor up -d` starts the continuous `monitor/watch.py` service with SQLite persistence, archival, per-slot rollback cooldowns, and `MONITOR_WEBHOOK_URL` alerts.
 
 **Start the router locally:**
 ```bash

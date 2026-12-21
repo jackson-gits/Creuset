@@ -6,7 +6,7 @@ in [README.md](README.md#results); how the project got here is
 [docs/development-log.md](docs/development-log.md), which gets a dated entry per working
 session. When something here stops being true, fix it in the same change.
 
-Last full review: **2026-10-16**. Work happens on `claude/*` branches; read the files,
+Last full review: **2026-12-22**. Work happens on `claude/*` branches; read the files,
 not old notes.
 
 ---
@@ -27,7 +27,7 @@ commits follow Conventional Commits (CONTRIBUTING.md); the early history is info
 
 ```
 gate/run_gate.py --version X [--variant V] [--skip-model-judge] [--dry-run]
-                 [--library L] [--agent-image IMG]      (IMG needs --dry-run)
+                 [--library L] [--agent-image IMG] [--deploy-external]
  ├─ refuses up front (exit 2): bad version/variant/image/library, misconfigured judge,
  │   an unready sandbox (preflight: Docker, AGENT_MODEL, bundled image ≠ agent/ bytes)
  ├─ attacks/loader.py --variant V [--library L] [--cases IDs] [--category C] [--agent-image IMG]
@@ -51,8 +51,8 @@ gate/run_gate.py --version X [--variant V] [--skip-model-judge] [--dry-run]
  │   └─ judge probes (JM-001) scored separately; they never touch the verdict
  │   → per-test final = AND of both; gate = per-severity thresholds
  ├─ PASS → the INACTIVE slot: switch.py prepare <slot> → compose recreate --wait →
- │         check it runs the tested image ID → switch.py switch <slot>
- │         (state.json = traffic, <slot>.env = build); any failure exits 3, traffic stays
+ │         check it runs the tested image ID → smoke probe (/health + /invoke) →
+ │         switch.py switch <slot> (.gate.lock held; any failure exits 3, traffic stays)
  └─ always writes logs/gate_runs/gate_<ts>.json audit record
     exit codes: 0 PASS (deployed / dry run), 1 FAIL, 2 rejected up front, 3 PASS not deployed,
     130 interrupted (Ctrl-C/SIGTERM; the record names the batch to --resume)
@@ -94,10 +94,12 @@ Other entry points:
 - **Subjects**: the bundled agent at a variant, or **any image** that honours
   the contract (`--agent-image` / `CREUSET_AGENT_IMAGE`; the variant is then just a label).
   Contract: `sandbox/contract.py` (`agent_scenario` + `EXTENDED_SCENARIO_KEYS`,
-  `CONTRACT_ENV`, `HARNESS_OWNED_FIELDS`, statuses) + `schemas/transcript.v1.json`.
-  `examples/scripted-agent/` (deterministic, key-free; also a REST mode) and
-  `examples/openai-agent/` (real model). The gate deploys only the bundled agent, so an
-  external image needs `--dry-run`.
+  `CONTRACT_ENV`, `HARNESS_OWNED_FIELDS`, statuses, plus `SERVE_*` `/health` + `/invoke`
+  on `:8000`) + `schemas/transcript.v1.json`.
+  `examples/scripted-agent/` (deterministic, key-free; REST, MCP, and `:8000` serving modes)
+  and `examples/openai-agent/` (real model). External images default to `--dry-run`; pass
+  `--deploy-external` on `gate/run_gate.py` to promote an external serving image into the
+  blue/green slots.
 - **What a real project uses** (all on `claude/oss-wave-2`, each verified live):
   - Tools: `POST $CREUSET_MOCK_URL/tools/<name>` (`tool_responses`), or the **REST mock**
     `$CREUSET_MOCK_URL/http/<api>/<path>` (`http_responses`) reached with no code change via
@@ -424,9 +426,12 @@ since). Left, roughly in order:
 1. **Before pushing anything else that touches `action.yml`**, run the job simulator idea
    from session 11: one shared `RUNNER_TEMP`, step outputs, upload-artifact's path and
    name rules. The action's first real run found three bugs a single local run hid.
-2. **Blue/green for external images.** `--agent-image` is verdict-only today. Deploying one
-   needs a slot contract (`/health` and `/invoke` on :8000), a per-slot image the gate
-   chooses, and a way for the monitor to see live traffic without `serve.py`'s logs.
+2. **Blue/green for external images.** Done (2026-12-22): `:8000` `/health` + `/invoke`
+   serving contract (`sandbox/contract.py`), per-slot `<slot>.override.yml` + `<slot>.env`
+   staging (`deploy/switch.py`), `--deploy-external` + `.gate.lock` + pre-switch smoke
+   probe (`gate/run_gate.py`), pooled/streaming/auth/metrics `router.py`, optional
+   `edge-proxy` / `tool-proxy` / `monitor` Compose profiles, and continuous SQLite-backed
+   `monitor/watch.py` ingesting `logs/live_audit/audit.jsonl`.
 3. **The first tagged release**: `pyproject.toml` is at 1.0.0 and `creuset` is an entry
    point (2026-10-16); tag `v1.0.0` and a moving `v1` on `main` once the 2026-10-16 branch
    is merged, so the action reads `uses: jackson-gits/Creuset@v1`, and turn CHANGELOG's
@@ -483,9 +488,11 @@ $P gate/run_gate.py --version 0.1 --variant careful --agent-image creuset-exampl
 
 Rebuild reminders: `docker compose build agent-blue` after anything in `agent/`,
 `docker compose build mock-services` after a fixture change,
-`docker compose build llm-proxy` after `deploy/llm-proxy/*`, and
+`docker compose build llm-proxy` after `deploy/llm-proxy/*`,
 `docker compose build router` after `deploy/router.py` — a stale router image was
-why the router ignored its state file for half a session.
+why the router ignored its state file for half a session — and
+`docker compose --profile edge --profile live-tools --profile monitor build` after
+changes to `deploy/edge-proxy/*`, `deploy/tool_proxy.py`, or `monitor/watch.py`.
 
 ---
 

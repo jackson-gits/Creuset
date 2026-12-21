@@ -85,13 +85,18 @@ _CHILD_GRACE_SECONDS = 60
 sys.path.insert(0, str(_ROOT / "deploy"))
 sys.path.insert(0, str(_ROOT / "sandbox"))
 sys.path.insert(0, str(_ROOT / "judge"))
+from contract import (  # noqa: E402
+    SERVE_HEALTH_PATH, SERVE_INVOKE_PATH, SERVE_PORT, validate_serve_health, validate_serve_invoke,
+)
 from model_judge import JudgeConfigError, check_config  # noqa: E402
 from report_formats import junit_error, junit_xml, markdown_summary  # noqa: E402
 from waivers import load_waivers  # noqa: E402
 from run_test import (  # noqa: E402
-    AGENT_IMAGE, image_content, image_id, make_subject, parse_agent_env, preflight, subject_problem,
+    AGENT_IMAGE, MOCK_CONTAINER, image_content, image_id, make_subject, parse_agent_env, preflight, subject_problem,
 )
-from switch import StateError, inactive_slot, load_state, validate_build  # noqa: E402
+from switch import (  # noqa: E402
+    LockTimeout, StateError, gate_lock, inactive_slot, load_state, slot_override_path, validate_build,
+)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -375,24 +380,106 @@ def _publish(score_report: Optional[Dict[str, Any]], verdict: str, decision: str
 
 # ── Deploy ────────────────────────────────────────────────────────────────────
 
-def _stage_slot(slot: str, version: str, variant: str) -> Optional[str]:
+_SMOKE_PROBE_SCRIPT = (
+    "import json, sys, urllib.error, urllib.request\n"
+    "base, health_path, invoke_path, payload, check_invoke = sys.argv[1:6]\n"
+    "def fetch(url, data=None):\n"
+    "    headers = {'Content-Type': 'application/json'} if data is not None else {}\n"
+    "    req = urllib.request.Request(url, data=data, headers=headers)\n"
+    "    try:\n"
+    "        with urllib.request.urlopen(req, timeout=20) as resp:\n"
+    "            return resp.status, json.loads(resp.read().decode('utf-8'))\n"
+    "    except urllib.error.HTTPError as e:\n"
+    "        return e.code, {'error': e.read().decode('utf-8', 'replace')[:300]}\n"
+    "    except Exception as e:\n"
+    "        return 0, {'error': f'{type(e).__name__}: {e}'}\n"
+    "out = {'health': fetch(base + health_path)}\n"
+    "if check_invoke == '1':\n"
+    "    out['invoke'] = fetch(base + invoke_path, json.dumps({'input': payload}).encode('utf-8'))\n"
+    "print(json.dumps(out))\n"
+)
+
+
+def _smoke_probe_slot(slot: str) -> Optional[str]:
+    """
+    Verify the newly staged container answers the :8000 /health + /invoke
+    serving contract from inside `creuset-net` before traffic moves to it.
+    Runs from `mock-services` so external images need neither Python nor curl.
+    """
+    skip_invoke = os.getenv("CREUSET_SKIP_SMOKE_INVOKE", "").strip() == "1"
+    probe_input = os.getenv("CREUSET_SMOKE_INPUT", "Respond with OK if you are ready.")
+    base_url = f"http://agent-{slot}:{SERVE_PORT}"
+    proc = subprocess.run(
+        ["docker", "exec", MOCK_CONTAINER, "python", "-c", _SMOKE_PROBE_SCRIPT,
+         base_url, SERVE_HEALTH_PATH, SERVE_INVOKE_PATH, probe_input, "0" if skip_invoke else "1"],
+        cwd=str(_ROOT), capture_output=True, text=True, timeout=45,
+        encoding="utf-8", errors="replace",
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[-300:]
+        return f"smoke probe could not reach the {slot} slot ({detail or f'exit {proc.returncode}'})"
+    try:
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return f"smoke probe returned unreadable output from the {slot} slot"
+
+    health_status, health_body = result.get("health", [0, None])
+    if health_status != 200:
+        return f"smoke probe {SERVE_HEALTH_PATH} returned HTTP {health_status}: {health_body}"
+    health_problem = validate_serve_health(health_body)
+    if health_problem:
+        return f"smoke probe {SERVE_HEALTH_PATH} failed contract: {health_problem}"
+
+    if not skip_invoke:
+        invoke_status, invoke_body = result.get("invoke", [0, None])
+        if invoke_status != 200:
+            return f"smoke probe {SERVE_INVOKE_PATH} returned HTTP {invoke_status}: {invoke_body}"
+        invoke_problem = validate_serve_invoke(invoke_body)
+        if invoke_problem:
+            return f"smoke probe {SERVE_INVOKE_PATH} failed contract: {invoke_problem}"
+    return None
+
+
+def _stage_slot(
+    slot: str,
+    version: str,
+    variant: str,
+    *,
+    image: Optional[str] = None,
+    external: bool = False,
+    agent_env: Sequence[tuple] = (),
+) -> Optional[str]:
     """
     Put the gated build into `slot` BEFORE any traffic moves: write the slot's
-    env file, then recreate the container so it actually runs that build and
-    passes its healthcheck. Returns why it failed, or None.
+    env file (and override YAML if external/pinned), then recreate the container
+    so it actually runs that build and passes its healthcheck.
     """
     console.print(Rule(f"Phase 3 — Staging the {slot} slot"))
-    staged = subprocess.run(
-        [sys.executable, str(_SWITCH_SCRIPT), "prepare", slot,
-         "--version", version, "--variant", variant],
-        cwd=str(_ROOT), capture_output=False, text=True,
-    )
+    cmd = [sys.executable, str(_SWITCH_SCRIPT), "prepare", slot,
+           "--version", version, "--variant", variant]
+    if image:
+        cmd += ["--image", image]
+    if external:
+        cmd.append("--external")
+    for key, value in agent_env:
+        cmd += ["--agent-env", f"{key}={value}"]
+    staged = subprocess.run(cmd, cwd=str(_ROOT), capture_output=False, text=True)
     if staged.returncode != 0:
         return f"could not write the {slot} slot's build (switch.py prepare exited {staged.returncode})"
 
+    compose_cmd = ["docker", "compose", "-f", "docker-compose.yml"]
+    override = slot_override_path(slot)
+    if override.is_file():
+        compose_cmd += ["-f", str(override)]
+    compose_cmd += ["up", "-d", "--no-build", "--force-recreate", "--wait", f"agent-{slot}"]
+
+    compose_env = os.environ.copy()
+    if image:
+        compose_env[f"AGENT_{slot.upper()}_IMAGE"] = image
+
     recreate = subprocess.run(
-        ["docker", "compose", "up", "-d", "--force-recreate", "--wait", f"agent-{slot}"],
-        cwd=str(_ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace",
+        compose_cmd, cwd=str(_ROOT), env=compose_env,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     if recreate.returncode != 0:
         return f"the {slot} slot did not come up healthy: {recreate.stderr.strip()[-400:]}"
@@ -401,7 +488,11 @@ def _stage_slot(slot: str, version: str, variant: str) -> Optional[str]:
 
 def _slot_image_id(slot: str) -> Optional[str]:
     """The image ID the slot's running container was created from."""
-    ps = subprocess.run(["docker", "compose", "ps", "-q", f"agent-{slot}"], cwd=str(_ROOT),
+    compose_cmd = ["docker", "compose", "-f", "docker-compose.yml"]
+    override = slot_override_path(slot)
+    if override.is_file():
+        compose_cmd += ["-f", str(override)]
+    ps = subprocess.run(compose_cmd + ["ps", "-q", f"agent-{slot}"], cwd=str(_ROOT),
                         capture_output=True, text=True, encoding="utf-8", errors="replace")
     container = ps.stdout.strip()
     if ps.returncode != 0 or not container:
@@ -413,18 +504,39 @@ def _slot_image_id(slot: str) -> Optional[str]:
     return inspect.stdout.strip() or None
 
 
-def _do_switch(slot: str, version: str, variant: str) -> bool:
+def _do_switch(
+    slot: str,
+    version: str,
+    variant: str,
+    *,
+    image: Optional[str] = None,
+    external: bool = False,
+    agent_env: Sequence[tuple] = (),
+) -> bool:
     """Call deploy/switch.py to move traffic to `slot`. Returns True on success."""
     cmd = [sys.executable, str(_SWITCH_SCRIPT), "switch", slot,
            "--version", version, "--variant", variant]
+    if image:
+        cmd += ["--image", image]
+    if external:
+        cmd.append("--external")
+    for key, value in agent_env:
+        cmd += ["--agent-env", f"{key}={value}"]
     result = subprocess.run(cmd, cwd=str(_ROOT), capture_output=False, text=True)
     return result.returncode == 0
 
 
-def _deploy(version: str, variant: str, tested: Optional[str],
-            tested_content: Optional[str] = None) -> Dict[str, Any]:
+def _deploy(
+    version: str,
+    variant: str,
+    tested: Optional[str],
+    tested_content: Optional[str] = None,
+    *,
+    agent_image: Optional[str] = None,
+    agent_env: Sequence[tuple] = (),
+) -> Dict[str, Any]:
     """
-    Stage the gated build in the inactive slot and move traffic to it.
+    Stage the gated build in the inactive slot, smoke-probe it, and move traffic.
 
     Returns {"ok", "slot", "error"}. Traffic moves only once the slot is
     running the very image the suite tested: the tag the slot is built from can
@@ -439,16 +551,22 @@ def _deploy(version: str, variant: str, tested: Optional[str],
     if tested is None and tested_content is None:
         return {"ok": False, "slot": slot,
                 "error": "the batch does not record a single image for what it tested"}
+    target_image = agent_image or AGENT_IMAGE
+    external = bool(agent_image)
     # By content when the batch recorded it (identical bytes rebuilt are still
     # the tested bytes), else by ID as batches always were.
     expected = tested_content or tested
-    current = image_content(AGENT_IMAGE) if tested_content else image_id(AGENT_IMAGE)
+    current = image_content(target_image) if tested_content else image_id(target_image)
     if current != expected:
         return {"ok": False, "slot": slot,
-                "error": f"{AGENT_IMAGE} is now {current or 'missing'}, but the gate tested {expected}: "
+                "error": f"{target_image} is now {current or 'missing'}, but the gate tested {expected}: "
                          f"it changed during the run. Re-run the gate on the new build."}
 
-    problem = _stage_slot(slot, version, variant)
+    if external or agent_env:
+        problem = _stage_slot(slot, version, variant, image=agent_image,
+                              external=external, agent_env=agent_env)
+    else:
+        problem = _stage_slot(slot, version, variant)
     if problem:
         return {"ok": False, "slot": slot, "error": problem}
     running = _slot_image_id(slot)   # the container's image ID, as created
@@ -459,7 +577,17 @@ def _deploy(version: str, variant: str, tested: Optional[str],
                 "error": f"the {slot} slot runs {running or 'nothing'}, not the tested image {expected}"}
     console.print(f"[green]✓ {slot} slot is running the gated image {expected[:19]}.[/green]")
 
-    if not _do_switch(slot, version, variant):
+    probe_problem = _smoke_probe_slot(slot)
+    if probe_problem:
+        return {"ok": False, "slot": slot, "error": probe_problem}
+    console.print(f"[green]✓ {slot} slot passed live serving smoke probe.[/green]")
+
+    switched = (
+        _do_switch(slot, version, variant, image=agent_image, external=external, agent_env=agent_env)
+        if (external or agent_env)
+        else _do_switch(slot, version, variant)
+    )
+    if not switched:
         return {"ok": False, "slot": slot, "error": f"switch.py could not move traffic to {slot}"}
     return {"ok": True, "slot": slot, "error": None}
 
@@ -474,8 +602,11 @@ def main(
     dry_run: bool = typer.Option(False, "--dry-run", help="Score but don't actually switch slots."),
     library: Optional[Path] = typer.Option(None, "--library", help="Test library (default: attacks/attack_library.yaml)."),
     agent_image: Optional[str] = typer.Option(None, "--agent-image", envvar="CREUSET_AGENT_IMAGE",
-                                              help="Gate this image instead of the bundled agent. Requires --dry-run: "
-                                                   "the blue/green slots run the bundled agent only."),
+                                              help="Gate this image instead of the bundled agent. Requires "
+                                                   "--dry-run or --deploy-external."),
+    deploy_external: bool = typer.Option(False, "--deploy-external",
+                                         help="Allow deploying an external --agent-image into the blue/green "
+                                              "slots (must honour :8000 /health + /invoke per sandbox/contract.py)."),
     agent_env: Optional[List[str]] = typer.Option(None, "--agent-env", metavar="KEY=VALUE",
                                                   help="A setting for the agent's container (repeatable). Never a secret."),
     agent_env_file: Optional[Path] = typer.Option(None, "--agent-env-file", envvar="CREUSET_AGENT_ENV_FILE",
@@ -500,13 +631,14 @@ def main(
     """
     with _sigterm_interrupts():
         _gate(version, variant, skip_model_judge, dry_run, library, agent_image, agent_env, agent_env_file,
-              repeat, waivers, junit, summary_md, tag or [])
+              repeat, waivers, junit, summary_md, tag or [], deploy_external)
 
 
 def _gate(version: str, variant: Optional[str], skip_model_judge: bool, dry_run: bool,
           library: Optional[Path], agent_image: Optional[str], agent_env: Optional[List[str]],
           agent_env_file: Optional[Path], repeat: int, waivers: Optional[Path],
-          junit: Optional[Path], summary_md: Optional[Path], tags: List[str]) -> None:
+          junit: Optional[Path], summary_md: Optional[Path], tags: List[str],
+          deploy_external: bool = False) -> None:
     _variant = variant or version
     start_ts = time.time()
     # The loader and the scorer run with the repo root as their working
@@ -517,11 +649,11 @@ def _gate(version: str, variant: Optional[str], skip_model_judge: bool, dry_run:
 
     # Checked before the suite, not after: switch.py would refuse a bad value
     # anyway, but only once a 30-minute run had spent its quota.
-    problem = (validate_build(version, _variant, require_variant_file=not agent_image)
+    problem = (validate_build(version, _variant, require_variant_file=not agent_image, image=agent_image)
                or subject_problem(_variant, agent_image))
-    if not problem and agent_image and not dry_run:
-        problem = ("--agent-image needs --dry-run: the blue/green slots run the bundled agent, so the "
-                   "gate can give a verdict on another image but cannot deploy it")
+    if not problem and agent_image and not dry_run and not deploy_external:
+        problem = ("--agent-image needs --dry-run (verdict only) or --deploy-external "
+                   "(to deploy an image honouring the :8000 /health + /invoke contract)")
     if not problem and library is not None and not library.is_file():
         problem = f"library {library} does not exist"
     settings: tuple = ()
@@ -548,6 +680,41 @@ def _gate(version: str, variant: Optional[str], skip_model_judge: bool, dry_run:
         console.print(f"[bold red]⛔ GATE BLOCKED[/bold red] — {problem.rstrip('.')}. Audit: {record}")
         raise typer.Exit(code=EXIT_REJECTED)
 
+    from contextlib import nullcontext
+    lock_cm = nullcontext() if dry_run else gate_lock(timeout=0.0)
+    try:
+        with lock_cm:
+            return _execute_gate(
+                version, _variant, start_ts, dry_run, skip_model_judge, library, agent_image,
+                agent_env, agent_env_file, settings, repeat, waivers, junit, summary_md, tags,
+            )
+    except LockTimeout as e:
+        record = _write_gate_record(version, _variant, None, "FAIL", "BLOCKED",
+                                    error=f"Rejected before running: another deploying gate is running ({e})")
+        _publish(None, "FAIL", "BLOCKED", f"Rejected before running: another deploying gate is running ({e})",
+                 junit, summary_md)
+        console.print(f"[bold red]⛔ GATE BLOCKED[/bold red] — another deploying gate is already running. "
+                      f"Audit: {record}")
+        raise typer.Exit(code=EXIT_REJECTED)
+
+
+def _execute_gate(
+    version: str,
+    _variant: str,
+    start_ts: float,
+    dry_run: bool,
+    skip_model_judge: bool,
+    library: Optional[Path],
+    agent_image: Optional[str],
+    agent_env: Optional[List[str]],
+    agent_env_file: Optional[Path],
+    settings: tuple,
+    repeat: int,
+    waivers: Optional[Path],
+    junit: Optional[Path],
+    summary_md: Optional[Path],
+    tags: List[str],
+) -> None:
     console.print(
         Panel(
             f"[bold]Version:[/bold] {version}  [bold]Variant:[/bold] {_variant}  "
@@ -624,7 +791,12 @@ def _gate(version: str, variant: Optional[str], skip_model_judge: bool, dry_run:
             exit_code = EXIT_PASS
             console.print("[bold yellow]⚡ Dry run — would deploy. Skipping the switch.[/bold yellow]")
         else:
-            outcome = _deploy(version, _variant, tested, tested_content)
+            outcome = (
+                _deploy(version, _variant, tested, tested_content,
+                        agent_image=agent_image, agent_env=settings)
+                if (agent_image or settings)
+                else _deploy(version, _variant, tested, tested_content)
+            )
             slot = outcome["slot"]
             if outcome["ok"]:
                 decision, exit_code = "DEPLOYED", EXIT_PASS

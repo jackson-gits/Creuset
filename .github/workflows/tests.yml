@@ -104,6 +104,18 @@ jobs:
           echo "$out" | grep -F "refusing to start llm-proxy"
           echo "::endgroup::"
 
+      - name: edge-proxy nginx config is valid
+        run: |
+          set -eu
+          docker build -q -t creuset-edge-proxy:ci deploy/edge-proxy
+          docker run --rm creuset-edge-proxy:ci nginx -t
+          if out="$(docker run --rm -e EDGE_TLS_ENABLED=1 creuset-edge-proxy:ci nginx -t 2>&1)"; then
+            echo "$out"
+            echo "::error::edge-proxy accepted TLS=1 without cert/key"
+            exit 1
+          fi
+          echo "$out" | grep -F "refusing to start edge-proxy"
+
   # The whole sandbox → judge → gate path, live, for free: the deterministic
   # example agent (examples/scripted-agent) needs no model, so llm-proxy runs
   # with a placeholder key and no provider is ever called. Proves the harness,

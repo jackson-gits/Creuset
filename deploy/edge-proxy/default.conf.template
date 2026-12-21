@@ -1,0 +1,35 @@
+limit_req_zone $binary_remote_addr zone=creuset_edge:10m rate=${EDGE_RATE_LIMIT};
+resolver ${EDGE_RESOLVER} valid=30s ipv6=off;
+resolver_timeout 5s;
+server_tokens off;
+
+server {
+    ${EDGE_LISTEN_BLOCK}
+
+    client_max_body_size ${EDGE_MAX_BODY};
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+
+    location = /healthz {
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    location / {
+        limit_req zone=creuset_edge burst=${EDGE_BURST} nodelay;
+        limit_req_status 429;
+
+        set $edge_upstream "${EDGE_UPSTREAM}";
+        proxy_pass http://$edge_upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 180s;
+        proxy_send_timeout 180s;
+    }
+}

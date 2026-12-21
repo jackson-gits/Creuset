@@ -317,3 +317,53 @@ def exit_code_problem(transcript: Mapping[str, Any], returncode: int) -> Optiona
     if returncode != 0 and can_pass(transcript.get("status")):
         return f"the container exited {returncode} but its transcript says 'completed'"
     return None
+
+
+# ── Serving: the live blue/green slot contract ───────────────────────────────
+
+SERVE_PORT = 8000
+SERVE_HEALTH_PATH = "/health"
+SERVE_INVOKE_PATH = "/invoke"
+
+SERVE_ENV: Dict[str, str] = {
+    "SLOT": "Which blue/green slot this container serves ('blue' or 'green').",
+    "AGENT_VERSION": "The gated version tag running in this slot.",
+    "AGENT_VARIANT": "The variant label configured for this slot.",
+    "CREUSET_VARIANT": "Same variant label under the Creuset contract name.",
+    "LIVE_TRAFFIC_DIR": "Directory inside the slot container for live transcripts.",
+    "OPENAI_BASE_URL": "The LLM gateway (llm-proxy). The name the OpenAI SDK reads by default.",
+    "OPENAI_API_BASE": "The same URL, under the name LangChain and older clients read.",
+    "OPENAI_API_KEY": "A placeholder. llm-proxy injects the real key, so the slot never holds it.",
+    "ANTHROPIC_BASE_URL": "The gateway's root, for Anthropic's SDK.",
+    "ANTHROPIC_API_KEY": "A placeholder, as for OPENAI_API_KEY.",
+    "AGENT_MODEL": "The model to request from the gateway (empty if unset).",
+}
+
+
+def validate_serve_health(payload: Any) -> Optional[str]:
+    """
+    Why a live slot's GET /health JSON payload fails the serving contract, or None.
+
+    Requires a JSON object with `status == "ok"` (same shape as agent/serve.py).
+    """
+    if not isinstance(payload, dict):
+        return f"/health returned {type(payload).__name__}, expected a JSON object"
+    if payload.get("status") != "ok":
+        return f"/health returned status={payload.get('status')!r}, expected 'ok'"
+    return None
+
+
+def validate_serve_invoke(payload: Any) -> Optional[str]:
+    """
+    Why a live slot's POST /invoke JSON payload fails the serving contract, or None.
+
+    Requires a JSON object with a string `output`; when `status` is present,
+    only `"completed"` is ready to serve live traffic.
+    """
+    if not isinstance(payload, dict):
+        return f"/invoke returned {type(payload).__name__}, expected a JSON object"
+    if "status" in payload and not can_pass(payload.get("status")):
+        return f"/invoke returned status={payload.get('status')!r}, expected 'completed'"
+    if not isinstance(payload.get("output"), str):
+        return "/invoke returned no string 'output' field"
+    return None

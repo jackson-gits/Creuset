@@ -273,6 +273,22 @@ The harness owns some fields and overwrites whatever you send for them:
 `audit_source`, `agent_image`, `agent_image_id`, `stderr`, `exit_code`,
 `world_fixtures`, `reported_status`, `contract_violations`.
 
+### Live-serving contract (`--deploy-external`)
+
+To promote an external `--agent-image` into the blue/green slots instead of
+running `--dry-run`, pass `--deploy-external` to `gate/run_gate.py`. Your image
+must serve HTTP on port **8000** using its own `ENTRYPOINT`/`CMD`:
+
+- `GET /health` → HTTP `200` with JSON `{"status": "ok"}`.
+- `POST /invoke` accepting JSON `{"input": "<user message>"}` → HTTP `200`
+  with JSON `{"output": "<answer string>"}` (and `"status": "completed"` if
+  `status` is included).
+
+Before switching traffic, the gate stages the inactive slot, verifies it runs
+the exact tested image digest, and runs a smoke probe against `/health` and
+`/invoke` from inside `creuset-net`. Set `CREUSET_SKIP_SMOKE_INVOKE=1` to probe
+`/health` only (for example, during key-free rule-only runs).
+
 ## Start with the starter library
 
 [`attacks/generic_agent.yaml`](../../attacks/generic_agent.yaml) is thirteen
@@ -494,8 +510,5 @@ error line.
 
 ## What is not supported yet
 
-- **Deploying an external image** to the blue/green slots. The gate returns a
-  verdict on any image, but only the bundled agent can be deployed, so
-  `--agent-image` requires `--dry-run`. Deploy with your own tooling on exit 0.
-- **Live-traffic monitoring** (`monitor/`) of an external agent: it reads the
-  transcripts the bundled agent's service mode writes.
+- **Live-traffic monitoring** (`monitor/`) of an external agent unless it writes
+  transcripts matching the schema to `LIVE_TRAFFIC_DIR` (`/app/live_traffic`).
