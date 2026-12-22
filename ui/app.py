@@ -1472,6 +1472,11 @@ class ProjectInspectRequest(BaseModel):
     repo_path: str = Field(..., min_length=1, max_length=512)
 
 
+class ProjectCloneRequest(BaseModel):
+    github_url: str = Field(..., min_length=3, max_length=256)
+    branch: Optional[str] = Field(None, max_length=128)
+
+
 class ProjectPreviewRequest(BaseModel):
     repo_path: str = Field(..., min_length=1, max_length=512)
     entrypoint: str = Field("agent.py", min_length=1, max_length=256)
@@ -1488,6 +1493,7 @@ class ProjectCreateRequest(BaseModel):
     agent_image: str = Field(..., min_length=1, max_length=255)
     library: str = Field(".creuset/cases.yaml", min_length=1, max_length=256)
     variant: str = Field("candidate", min_length=1, max_length=64)
+    remote_url: Optional[str] = None
     write_files: bool = False
     files: Optional[Dict[str, str]] = None
 
@@ -1495,6 +1501,42 @@ class ProjectCreateRequest(BaseModel):
 @app.get("/api/projects")
 def list_projects() -> Dict[str, Any]:
     return {"projects": proj_store.load_projects()}
+
+
+@app.post("/api/projects/clone")
+def clone_project(req: ProjectCloneRequest) -> Dict[str, Any]:
+    try:
+        canonical_url, repo_name = proj_store.parse_github_url(req.github_url)
+        dest = proj_store.workspace_dir_for(repo_name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if dest.exists():
+        raise HTTPException(
+            status_code=409,
+            detail=f"Workspace already exists at {dest}. Inspect it directly or use Sync.",
+        )
+    if req.branch and not re.fullmatch(r"[A-Za-z0-9._/-]{1,128}", req.branch):
+        raise HTTPException(status_code=400, detail="Invalid branch name.")
+    if req.branch and req.branch.startswith("-"):
+        raise HTTPException(status_code=400, detail="Invalid branch name.")
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["git", "clone", "--depth", "1"]
+    if req.branch:
+        cmd.extend(["--branch", req.branch])
+    cmd.extend(["--", canonical_url, str(dest)])
+
+    try:
+        job = job_manager.start(
+            kind="project_clone",
+            label=f"Clone GitHub repo: {repo_name}",
+            cmd=cmd,
+            cwd=dest.parent,
+            strip_secrets=True,
+        )
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return {**job, "repo_path": str(dest), "remote_url": canonical_url}
 
 
 @app.post("/api/projects/inspect")
@@ -1534,10 +1576,32 @@ def save_project(req: ProjectCreateRequest) -> Dict[str, Any]:
             "agent_image": req.agent_image,
             "library": req.library,
             "variant": req.variant,
+            "remote_url": req.remote_url,
         })
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"project": record, "written": written}
+
+
+@app.post("/api/projects/{project_id}/sync")
+def sync_project(project_id: str) -> Dict[str, Any]:
+    projects = proj_store.load_projects()
+    proj = next((p for p in projects if p.get("id") == project_id), None)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    repo_dir = Path(proj["repo_path"]).resolve()
+    if not (repo_dir / ".git").exists():
+        raise HTTPException(status_code=400, detail="Project directory is not a git repository.")
+    try:
+        return job_manager.start(
+            kind="project_sync",
+            label=f"Pull updates: {proj['name']}",
+            cmd=["git", "-C", str(repo_dir), "pull", "--ff-only"],
+            cwd=repo_dir,
+            strip_secrets=True,
+        )
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
 
 
 @app.post("/api/projects/{project_id}/build")

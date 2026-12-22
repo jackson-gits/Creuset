@@ -15,15 +15,19 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 _ROOT = Path(__file__).resolve().parent.parent
 _LOGS = _ROOT / "logs"
 _PROJECTS_FILE = _LOGS / "projects.json"
+_WORKSPACES_DIR = _LOGS / "workspaces"
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
 _VARIANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_GITHUB_URL_RE = re.compile(
+    r"^(?:https://github\.com/)?([A-Za-z0-9_.-]{1,64})/([A-Za-z0-9_.-]{1,100})(?:\.git)?/?$"
+)
 
 _SDK_PATTERNS = {
     "openai": re.compile(r"\b(?:from\s+openai|import\s+openai|OpenAI\s*\()"),
@@ -36,6 +40,33 @@ _SDK_PATTERNS = {
 def slugify(name: str) -> str:
     s = re.sub(r"[^a-z0-9_-]+", "-", (name or "").strip().lower()).strip("-_")
     return s[:48] or "agent-project"
+
+
+def parse_github_url(raw_url: str) -> Tuple[str, str]:
+    """
+    Validate an HTTPS GitHub URL or `owner/repo` shorthand.
+    Rejects non-GitHub schemes, embedded credentials, path traversal, and leading '-'.
+    Returns (canonical_https_url, repo_name).
+    """
+    raw = (raw_url or "").strip()
+    m = _GITHUB_URL_RE.fullmatch(raw)
+    if not m:
+        raise ValueError("Enter a GitHub repository as https://github.com/owner/repo or owner/repo.")
+    owner, repo = m.group(1), m.group(2)
+    for part in (owner, repo):
+        if part in (".", "..") or ".." in part or part.startswith("-"):
+            raise ValueError("Invalid GitHub owner or repository name.")
+    return f"https://github.com/{owner}/{repo}.git", repo
+
+
+def workspace_dir_for(repo_name: str, workspaces_root: Optional[Path] = None) -> Path:
+    """Resolve a deterministic workspace folder under logs/workspaces/."""
+    root = (workspaces_root or _WORKSPACES_DIR).resolve()
+    slug = slugify(repo_name)
+    target = (root / slug).resolve()
+    if target.parent != root:
+        raise ValueError("Invalid workspace path.")
+    return target
 
 
 def validate_repo_dir(raw_path: str) -> Path:
@@ -53,19 +84,21 @@ def validate_repo_dir(raw_path: str) -> Path:
     return p
 
 
-def load_projects(projects_file: Path = _PROJECTS_FILE) -> List[Dict[str, Any]]:
-    if not projects_file.is_file():
+def load_projects(projects_file: Optional[Path] = None) -> List[Dict[str, Any]]:
+    pf = projects_file or _PROJECTS_FILE
+    if not pf.is_file():
         return []
     try:
-        data = json.loads(projects_file.read_text(encoding="utf-8"))
+        data = json.loads(pf.read_text(encoding="utf-8"))
         return data if isinstance(data, list) else []
     except (OSError, json.JSONDecodeError):
         return []
 
 
-def save_projects(projects: List[Dict[str, Any]], projects_file: Path = _PROJECTS_FILE) -> None:
-    projects_file.parent.mkdir(parents=True, exist_ok=True)
-    projects_file.write_text(json.dumps(projects, indent=2), encoding="utf-8")
+def save_projects(projects: List[Dict[str, Any]], projects_file: Optional[Path] = None) -> None:
+    pf = projects_file or _PROJECTS_FILE
+    pf.parent.mkdir(parents=True, exist_ok=True)
+    pf.write_text(json.dumps(projects, indent=2), encoding="utf-8")
 
 
 def inspect_repo(repo_dir: Path) -> Dict[str, Any]:
@@ -339,8 +372,9 @@ def write_scaffold(repo_dir: Path, files: Dict[str, str]) -> List[str]:
     return written
 
 
-def upsert_project(entry: Dict[str, Any], projects_file: Path = _PROJECTS_FILE) -> Dict[str, Any]:
-    projects = load_projects(projects_file)
+def upsert_project(entry: Dict[str, Any], projects_file: Optional[Path] = None) -> Dict[str, Any]:
+    pf = projects_file or _PROJECTS_FILE
+    projects = load_projects(pf)
     pid = slugify(entry.get("id") or entry.get("name") or "")
     if not _SLUG_RE.fullmatch(pid):
         raise ValueError("Invalid project id.")
@@ -360,18 +394,20 @@ def upsert_project(entry: Dict[str, Any], projects_file: Path = _PROJECTS_FILE) 
         "agent_image": image or f"creuset-proj-{pid}:latest",
         "library": str(entry.get("library") or ".creuset/cases.yaml"),
         "variant": variant,
+        "remote_url": entry.get("remote_url"),
         "updated_at": int(time.time()),
     }
     projects = [p for p in projects if p.get("id") != pid]
     projects.insert(0, record)
-    save_projects(projects, projects_file)
+    save_projects(projects, pf)
     return record
 
 
-def delete_project(project_id: str, projects_file: Path = _PROJECTS_FILE) -> bool:
-    projects = load_projects(projects_file)
+def delete_project(project_id: str, projects_file: Optional[Path] = None) -> bool:
+    pf = projects_file or _PROJECTS_FILE
+    projects = load_projects(pf)
     kept = [p for p in projects if p.get("id") != project_id]
     if len(kept) == len(projects):
         return False
-    save_projects(kept, projects_file)
+    save_projects(kept, pf)
     return True

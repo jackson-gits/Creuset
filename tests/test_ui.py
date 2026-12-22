@@ -416,3 +416,45 @@ def test_projects_inspect_preview_scaffold_and_registry(tmp_path, monkeypatch):
     assert deleted.status_code == 200
     assert (repo / ".creuset" / "cases.yaml").is_file()  # repo files stay untouched on disk
 
+
+@pytest.mark.parametrize("bad_url", [
+    "file:///etc/passwd",
+    "http://github.com/owner/repo",
+    "https://evil.example/owner/repo",
+    "https://token@github.com/owner/repo",
+    "../owner/repo",
+    "-flag/repo",
+])
+def test_github_url_validation_rejects_unsafe_inputs(bad_url):
+    import ui.projects as proj_store
+    with pytest.raises(ValueError):
+        proj_store.parse_github_url(bad_url)
+
+
+def test_github_clone_endpoint_validation_and_conflict(tmp_path, monkeypatch):
+    import ui.app as ui_app
+    import ui.projects as proj_store
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(proj_store, "_WORKSPACES_DIR", tmp_path / "workspaces")
+    monkeypatch.setattr(proj_store, "_PROJECTS_FILE", tmp_path / "projects.json")
+    client = TestClient(ui_app.app, base_url="http://127.0.0.1:8090")
+
+    bad = client.post("/api/projects/clone", json={"github_url": "file:///tmp/evil"})
+    assert bad.status_code == 400
+
+    bad_branch = client.post("/api/projects/clone", json={
+        "github_url": "https://github.com/jackson-gits/Creuset",
+        "branch": "--upload-pack=evil",
+    })
+    assert bad_branch.status_code == 400
+
+    # Existing workspace returns 409 Conflict instead of overwriting
+    (tmp_path / "workspaces" / "creuset").mkdir(parents=True)
+    conflict = client.post("/api/projects/clone", json={"github_url": "jackson-gits/Creuset"})
+    assert conflict.status_code == 409
+
+    # Valid canonicalization
+    url, name = proj_store.parse_github_url("jackson-gits/Creuset")
+    assert url == "https://github.com/jackson-gits/Creuset.git" and name == "Creuset"
+

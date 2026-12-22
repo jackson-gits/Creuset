@@ -429,12 +429,22 @@ export function App() {
             <ProjectsScreen
               reports={overviewQuery.data?.reports ?? []}
               activeProjectId={activeProjectId}
-              jobRunning={job?.status === "running"}
+              job={job}
               onSelectProject={(proj, goTo) => {
                 setActiveProjectId(proj?.id ?? null);
                 if (goTo) setTab(goTo);
               }}
               onBuildImage={(projectId) => startJob(() => api.buildProjectImage(projectId))}
+              onSyncRepo={(projectId) => startJob(() => api.syncProject(projectId))}
+              onCloneRepo={async (githubUrl, branch) => {
+                let res: { repo_path: string; remote_url: string } = { repo_path: "", remote_url: "" };
+                await startJob(async () => {
+                  const cloned = await api.cloneProject(githubUrl, branch);
+                  res = { repo_path: cloned.repo_path, remote_url: cloned.remote_url };
+                  return cloned;
+                });
+                return res;
+              }}
             />
           )}
 

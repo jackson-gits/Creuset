@@ -24,6 +24,8 @@ logs/*.json
 logs/gate_runs/*.json
 logs/live_traffic/*.json
 logs/runs/
+logs/imported/
+logs/workspaces/
 !logs/.gitkeep
 !logs/gate_runs/.gitkeep
 !logs/live_traffic/.gitkeep

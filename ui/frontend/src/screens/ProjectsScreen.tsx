@@ -1,12 +1,14 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   Eye,
   FolderGit2,
+  GitBranch,
   Hammer,
   Play,
   Plus,
+  RefreshCw,
   Search,
   ShieldAlert,
   Trash2,
@@ -18,6 +20,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import {
   api,
   formatWhen,
+  type JobRecord,
   type ProjectInspection,
   type ProjectRecord,
   type ReportCard,
@@ -26,23 +29,34 @@ import {
 interface ProjectsScreenProps {
   reports: ReportCard[];
   activeProjectId: string | null;
-  jobRunning: boolean;
+  job: JobRecord | null;
   onSelectProject: (project: ProjectRecord | null, goTo?: "run" | "results") => void;
   onBuildImage: (projectId: string) => void;
+  onCloneRepo: (githubUrl: string, branch?: string) => Promise<{ repo_path: string; remote_url: string }>;
+  onSyncRepo: (projectId: string) => void;
 }
 
 export function ProjectsScreen({
   reports,
   activeProjectId,
-  jobRunning,
+  job,
   onSelectProject,
   onBuildImage,
+  onCloneRepo,
+  onSyncRepo,
 }: ProjectsScreenProps) {
   const queryClient = useQueryClient();
   const projectsQuery = useQuery({
     queryKey: ["projects"],
     queryFn: api.projects,
   });
+
+  const jobRunning = job?.status === "running";
+  const [sourceMode, setSourceMode] = useState<"local" | "github">("local");
+  const [githubUrl, setGithubUrl] = useState("");
+  const [githubBranch, setGithubBranch] = useState("");
+  const [remoteUrl, setRemoteUrl] = useState<string | null>(null);
+  const [pendingClonePath, setPendingClonePath] = useState<string | null>(null);
 
   const [repoPath, setRepoPath] = useState("");
   const [inspection, setInspection] = useState<ProjectInspection | null>(null);
@@ -62,19 +76,48 @@ export function ProjectsScreen({
 
   const projects = projectsQuery.data?.projects ?? [];
 
-  const handleInspect = async () => {
+  const inspectPath = async (targetPath: string) => {
     setBusy(true);
     setError(null);
     setStatusMsg(null);
     setPreviewFiles(null);
     try {
-      const info = await api.inspectProject(repoPath);
+      const info = await api.inspectProject(targetPath);
       setInspection(info);
       setName(info.name);
       setLanguage(info.language);
       setEntrypoint(info.suggested_entrypoint);
       setAgentImage(info.suggested_image);
       setLibrary(info.suggested_library);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleInspect = () => inspectPath(repoPath);
+
+  useEffect(() => {
+    if (pendingClonePath && job?.kind === "project_clone" && job.status === "completed") {
+      const target = pendingClonePath;
+      setPendingClonePath(null);
+      setRepoPath(target);
+      inspectPath(target);
+    }
+  }, [pendingClonePath, job?.kind, job?.status]);
+
+  const handleClone = async () => {
+    setBusy(true);
+    setError(null);
+    setStatusMsg(null);
+    try {
+      const res = await onCloneRepo(githubUrl.trim(), githubBranch.trim() || undefined);
+      if (res.repo_path) {
+        setRemoteUrl(res.remote_url);
+        setPendingClonePath(res.repo_path);
+        setRepoPath(res.repo_path);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -116,6 +159,7 @@ export function ProjectsScreen({
         agent_image: agentImage.trim(),
         library: library.trim(),
         variant: variant.trim(),
+        remote_url: remoteUrl,
         write_files: writeFiles,
         files: writeFiles ? previewFiles ?? undefined : undefined,
       });
@@ -177,23 +221,71 @@ export function ProjectsScreen({
             Add or Configure Repository
           </CardTitle>
           <CardDescription>
-            Step 1: Enter a local repository folder path and inspect it (Python auto-detected; any contract image supported).
+            Step 1: Choose a local folder or clone a GitHub repo into <span className="font-mono">logs/workspaces/</span>, then inspect and preview <span className="font-mono">.creuset/</span> files.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="flex flex-wrap gap-2">
-            <input
-              type="text"
-              className="flex-1 min-w-64 rounded-md border bg-background px-3 py-1.5 text-sm font-mono"
-              placeholder="e.g. D:\projects\my-agent"
-              value={repoPath}
-              onChange={(e) => setRepoPath(e.target.value)}
-            />
-            <Button size="sm" onClick={handleInspect} disabled={busy || !repoPath.trim()}>
-              <Search className="h-3.5 w-3.5" aria-hidden="true" />
-              Inspect &amp; Auto-Fill
+            <Button
+              size="sm"
+              variant={sourceMode === "local" ? "secondary" : "outline"}
+              onClick={() => setSourceMode("local")}
+            >
+              Local Folder
+            </Button>
+            <Button
+              size="sm"
+              variant={sourceMode === "github" ? "secondary" : "outline"}
+              onClick={() => setSourceMode("github")}
+            >
+              <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
+              Clone from GitHub URL
             </Button>
           </div>
+
+          {sourceMode === "local" ? (
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                className="flex-1 min-w-64 rounded-md border bg-background px-3 py-1.5 text-sm font-mono"
+                placeholder="e.g. D:\projects\my-agent"
+                value={repoPath}
+                onChange={(e) => {
+                  setRepoPath(e.target.value);
+                  setRemoteUrl(null);
+                }}
+              />
+              <Button size="sm" onClick={handleInspect} disabled={busy || !repoPath.trim()}>
+                <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                Inspect &amp; Auto-Fill
+              </Button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                className="flex-1 min-w-64 rounded-md border bg-background px-3 py-1.5 text-sm font-mono"
+                placeholder="https://github.com/owner/repo or owner/repo"
+                value={githubUrl}
+                onChange={(e) => setGithubUrl(e.target.value)}
+              />
+              <input
+                type="text"
+                className="w-36 rounded-md border bg-background px-3 py-1.5 text-sm font-mono"
+                placeholder="branch (optional)"
+                value={githubBranch}
+                onChange={(e) => setGithubBranch(e.target.value)}
+              />
+              <Button
+                size="sm"
+                onClick={handleClone}
+                disabled={busy || jobRunning || !githubUrl.trim()}
+              >
+                <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
+                Clone &amp; Inspect
+              </Button>
+            </div>
+          )}
 
           {inspection && (
             <div className="rounded-md border bg-muted/30 p-3 text-xs space-y-1.5">
@@ -389,6 +481,18 @@ export function ProjectsScreen({
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
+                      {p.remote_url && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={jobRunning}
+                          onClick={() => onSyncRepo(p.id)}
+                          title={`git pull --ff-only from ${p.remote_url}`}
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                          Sync
+                        </Button>
+                      )}
                       <Button
                         size="sm"
                         variant="outline"

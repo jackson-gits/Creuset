@@ -379,6 +379,7 @@ export interface ProjectRecord {
   agent_image: string;
   library: string;
   variant: string;
+  remote_url?: string | null;
   updated_at: number;
 }
 
@@ -505,9 +506,17 @@ export const api = {
     agent_image: string;
     library: string;
     variant: string;
+    remote_url?: string | null;
     write_files: boolean;
     files?: Record<string, string>;
   }) => postJson<{ project: ProjectRecord; written: string[] }>("/api/projects", payload),
+  cloneProject: (github_url: string, branch?: string) =>
+    postJson<JobRecord & { repo_path: string; remote_url: string }>("/api/projects/clone", {
+      github_url,
+      branch: branch || undefined,
+    }),
+  syncProject: (id: string) =>
+    request<JobRecord>(`/api/projects/${encodeURIComponent(id)}/sync`, { method: "POST" }),
   buildProjectImage: (id: string) =>
     request<JobRecord>(`/api/projects/${encodeURIComponent(id)}/build`, { method: "POST" }),
   deleteProject: (id: string) =>
