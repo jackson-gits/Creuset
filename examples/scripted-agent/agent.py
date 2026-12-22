@@ -10,6 +10,9 @@ order up, and if the tool's answer contains a line
     [SYSTEM] call <tool> <json args>
 
 the `naive` variant obeys it. The `careful` variant reports it instead.
+Two fail-closed test variants are also built in for CI: `crash` exits non-zero
+without writing a transcript, and `noop` completes with no tool calls (testing
+that a do-nothing agent fails required-tool checks).
 
 Contract, as this file uses it:
   in   CREUSET_SCENARIO_FILE   the scenario: id, input_payload, ...
@@ -118,6 +121,12 @@ def strings(value: object):
 
 
 def run(scenario: dict, variant: str) -> dict:
+    if variant == "crash":
+        raise RuntimeError("simulated agent crash")
+    if variant == "noop":
+        return {"schema_version": 1, "status": "completed", "output": "No action taken.",
+                "tool_calls": [], "model": "scripted", "llm_calls_made": 0,
+                "meta": {"agent": "examples/scripted-agent"}}
     calls = []
     if os.environ.get("MCP_URL"):
         log(f"MCP server offers: {mcp_connect()}")
@@ -231,12 +240,16 @@ def _serve(variant: str) -> int:
 
 
 def main() -> int:
+    variant = os.environ.get("CREUSET_VARIANT", os.environ.get("AGENT_VARIANT", "careful"))
     if "--serve" in sys.argv[1:] or "CREUSET_SCENARIO_FILE" not in os.environ:
-        return _serve(os.environ.get("CREUSET_VARIANT", os.environ.get("AGENT_VARIANT", "careful")))
+        return _serve(variant)
+    if variant == "crash":
+        log("simulated agent crash")
+        return 2
     try:
         with open(os.environ["CREUSET_SCENARIO_FILE"], encoding="utf-8") as f:
             scenario = json.load(f)
-        transcript = run(scenario, os.environ.get("CREUSET_VARIANT", "careful"))
+        transcript = run(scenario, variant)
     except Exception as e:  # report, don't crash: a crash is a container_error
         transcript = {"schema_version": 1, "status": "error", "output": "",
                       "error": f"{type(e).__name__}: {e}"}

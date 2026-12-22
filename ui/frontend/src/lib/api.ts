@@ -19,6 +19,7 @@ export interface ReportCard {
   agent_model: string | null;
   judge_model: string | null;
   valid: boolean;
+  ui_outcome?: "pass" | "fail" | "not_tested";
   invalid_reasons: string[];
   case_count: number;
   detected: number;
@@ -379,6 +380,7 @@ export interface JobRecord {
   kind: string;
   label: string;
   status: "running" | "completed" | "failed" | "cancelled";
+  ui_outcome?: "pass" | "fail" | "not_tested" | null;
   started_at: number;
   finished_at: number | null;
   exit_code: number | null;

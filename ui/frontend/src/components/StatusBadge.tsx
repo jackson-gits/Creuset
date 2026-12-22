@@ -46,6 +46,41 @@ export function ValidBadge({ valid }: { valid: boolean | null | undefined }) {
   );
 }
 
+export function OutcomeBadge({
+  outcome,
+  valid,
+  verdict,
+}: {
+  outcome?: "pass" | "fail" | "not_tested" | null;
+  valid?: boolean | null;
+  verdict?: string | null;
+}) {
+  const resolved =
+    outcome ?? (valid === false ? "not_tested" : verdict === "PASS" ? "pass" : "fail");
+  if (resolved === "pass") {
+    return (
+      <Badge variant="pass">
+        <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+        PASS
+      </Badge>
+    );
+  }
+  if (resolved === "not_tested") {
+    return (
+      <Badge variant="warn" title="Not tested (invalid measurement, crash, or exit 2/3/130) — blocks release">
+        <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+        NOT TESTED
+      </Badge>
+    );
+  }
+  return (
+    <Badge variant="fail">
+      <XCircle className="h-3 w-3" aria-hidden="true" />
+      FAIL
+    </Badge>
+  );
+}
+
 export function CheckStatusBadge({ status }: { status: "ok" | "warn" | "fail" | "skip" }) {
   switch (status) {
     case "ok":

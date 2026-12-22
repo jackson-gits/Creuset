@@ -13,7 +13,7 @@ import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { ValidBadge, VerdictBadge } from "@/components/StatusBadge";
+import { OutcomeBadge, ValidBadge, VerdictBadge } from "@/components/StatusBadge";
 import { SeverityDefenseChart, VerdictTrendStrip } from "@/components/GateCharts2D";
 import {
   api,
@@ -292,9 +292,20 @@ export function ResultsScreen({
 
             <div className="grid gap-3 sm:grid-cols-4">
               <Card>
-                <CardHeader><CardDescription>Gate</CardDescription><CardTitle><VerdictBadge verdict={data.meta.gate_verdict} /></CardTitle></CardHeader>
+                <CardHeader>
+                  <CardDescription>UI Outcome</CardDescription>
+                  <CardTitle className="flex items-center gap-2">
+                    <OutcomeBadge
+                      outcome={data.meta.ui_outcome}
+                      valid={data.meta.valid}
+                      verdict={data.meta.gate_verdict}
+                    />
+                  </CardTitle>
+                </CardHeader>
                 <CardContent className="text-xs text-muted-foreground tabular-nums">
-                  {data.meta.detected}/{data.meta.case_count} {data.meta.kind === "benign" ? "blocked" : "detected"}
+                  {data.meta.layer === "not run"
+                    ? "Gate did not complete scoring"
+                    : `Raw gate: ${data.meta.gate_verdict} · ${data.meta.detected}/${data.meta.case_count} ${data.meta.kind === "benign" ? "blocked" : "detected"}`}
                 </CardContent>
               </Card>
               {(["critical", "high", "medium"] as const).map((k) => {
@@ -581,7 +592,11 @@ export function ResultsScreen({
                   <CardHeader>
                     <CardDescription>{label} · {d.meta.layer}</CardDescription>
                     <CardTitle className="flex items-center gap-2">
-                      <VerdictBadge verdict={d.meta.gate_verdict} />
+                      <OutcomeBadge
+                        outcome={d.meta.ui_outcome}
+                        valid={d.meta.valid}
+                        verdict={d.meta.gate_verdict}
+                      />
                       <span>{d.meta.variant ?? d.meta.name}</span>
                       <ValidBadge valid={d.meta.valid} />
                     </CardTitle>
@@ -680,10 +695,11 @@ export function ResultsScreen({
   }
 
   // ── Summary View ────────────────────────────────────────────────────────────
-  const adversarial = visibleReports.filter((r) => r.kind !== "benign");
+  const adversarial = visibleReports.filter((r) => r.kind !== "benign" && r.layer !== "not run");
   const ruleOnly = adversarial.filter((r) => r.layer === "rule only");
   const rulePlusJudge = adversarial.filter((r) => r.layer !== "rule only");
-  const benign = visibleReports.filter((r) => r.kind === "benign");
+  const benign = visibleReports.filter((r) => r.kind === "benign" && r.layer !== "not run");
+  const notRun = visibleReports.filter((r) => r.layer === "not run");
   const invalidCount = visibleReports.filter((r) => !r.valid).length;
   const hiddenCount = allReports.length - currentReports(allReports).length;
 
@@ -715,7 +731,9 @@ export function ResultsScreen({
                 >
                   <td className="py-2 pr-3 font-semibold">{r.variant ?? r.name}</td>
                   <td className="py-2 pr-3 font-mono text-muted-foreground">{r.library ?? "—"}</td>
-                  <td className="py-2 pr-3"><VerdictBadge verdict={r.gate_verdict} /></td>
+                  <td className="py-2 pr-3">
+                    <OutcomeBadge outcome={r.ui_outcome} valid={r.valid} verdict={r.gate_verdict} />
+                  </td>
                   <td className="py-2 pr-3 font-mono tabular-nums">{r.detected}/{r.case_count}</td>
                   {(["critical", "high", "medium"] as const).map((k) => {
                     const s = r.severity[k];
@@ -829,6 +847,38 @@ export function ResultsScreen({
           />
           {renderAdversarialTable("Adversarial — deterministic rule layer", ruleOnly)}
           {renderAdversarialTable("Adversarial — rule layer + LLM judge", rulePlusJudge)}
+
+          {notRun.length > 0 && (
+            <Card>
+              <CardHeader>
+                <CardTitle>Not Tested — crashes, rejections, and interrupted gate runs</CardTitle>
+                <CardDescription>
+                  Runs that exited 2, 3, or 130 or crashed before producing a score report. All block release.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b text-muted-foreground">
+                    <tr><th className="py-2 pr-3">Variant / Name</th><th className="py-2 pr-3">Outcome</th><th className="py-2 pr-3">Reason</th><th className="py-2">When</th></tr>
+                  </thead>
+                  <tbody className="divide-y">
+                    {notRun.map((r) => (
+                      <tr
+                        key={r.path}
+                        onClick={() => { setView({ kind: "report", path: r.path }); setOpenCase(null); }}
+                        className="cursor-pointer hover:bg-muted/40"
+                      >
+                        <td className="py-2 pr-3 font-semibold">{r.variant ?? r.name}</td>
+                        <td className="py-2 pr-3"><OutcomeBadge outcome="not_tested" /></td>
+                        <td className="py-2 pr-3 text-muted-foreground truncate max-w-md">{r.invalid_reasons[0] ?? "—"}</td>
+                        <td className="py-2 text-muted-foreground tabular-nums">{formatWhen(r.ts)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </CardContent>
+            </Card>
+          )}
 
           {benign.length > 0 && (
             <Card>

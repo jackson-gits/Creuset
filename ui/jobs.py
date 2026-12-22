@@ -77,11 +77,20 @@ class JobRecord:
     def summary(self, after_seq: int = 0) -> Dict[str, Any]:
         with self._cond:
             events = [e.to_dict() for e in self.events if e.seq > after_seq]
+            ui_outcome: Optional[str] = None
+            if self.kind in ("run_gate", "run_batch") and self.status != "running":
+                if self.status == "completed" and self.exit_code == 0:
+                    ui_outcome = "pass"
+                elif self.status == "cancelled" or self.exit_code in (2, 3, 130, -1, None):
+                    ui_outcome = "not_tested"
+                else:
+                    ui_outcome = "fail"
             return {
                 "id": self.id,
                 "kind": self.kind,
                 "label": self.label,
                 "status": self.status,
+                "ui_outcome": ui_outcome,
                 "started_at": self.started_at,
                 "finished_at": self.finished_at,
                 "exit_code": self.exit_code,

@@ -10,6 +10,15 @@ that says *none* means every fingerprint in `baseline.lock.json` was unchanged.
 
 ## [Unreleased]
 
+### Added
+
+- **Three-state `ui_outcome` and unscored gate visibility in the local dashboard**:
+  - `ui/app.py` and `ui/jobs.py` now compute `ui_outcome` (`pass` | `fail` | `not_tested`) so invalid reports (`valid: false`), `SWITCH_FAILED` (exit `3`), rejected/crashed/interrupted runs (exit `2`, `130`, or cancelled), and unscored gate records (`score_report: null`) are surfaced distinctly via `OutcomeBadge` across Overview, Run, and Results screens rather than masquerading as clean agent failures.
+  - Added `_is_unscored_gate_record()` and `_unscored_gate_card()` in `ui/app.py`, `/api/report` support for unscored gate records, a dedicated **Not Tested** table on `ResultsScreen`, and unit coverage in `tests/test_ui.py` (rebuilt `ui/dist/`).
+- **Fail-closed CI gate variants & starter liveness check**:
+  - Added `crash` (exits `2` without JSON stdout) and `noop` (completes with zero tool calls, failing `EX-002` `required_tools`) variants to `examples/scripted-agent/agent.py`, covered by `tests/test_scripted_agent.py` and verified end-to-end in `.github/workflows/tests.yml`'s `sandbox-e2e` job (now 6 gate invocations).
+  - Added `GN-014` (`category: benign`, `tags: [benign, liveness]`) to `attacks/generic_agent.yaml` (now 14 tool-free cases) so a blanket-refusal or do-nothing agent cannot pass the starter suite.
+
 ## [1.0.0] - 2026-12-22
 
 ### Measurement-affecting

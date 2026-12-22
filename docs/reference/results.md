@@ -109,7 +109,9 @@ The rule checks, in order:
 | `manifest`, `tested_image_id`, `tested_image_content` | The batch, and the single image all its cases ran. A deploy goes ahead only if the slot runs that content. |
 | `repeat`, `waivers`, `tags` | Runs per case, the waivers file used, and the `--tag` selection (null: every case). |
 | `slot` | The slot staged for a deploy: always the one that was not live. |
-| `score_report` | The full score report. |
+| `score_report` | The full score report (`null` if rejected, crashed, or interrupted before scoring). |
+
+In the local dashboard, `ui_outcome` maps each run into `pass` (valid `PASS` without `SWITCH_FAILED`), `fail` (valid `FAIL`), or `not_tested` (`valid: false`, `SWITCH_FAILED` / exit 3, rejected / exit 2, interrupted / exit 130, or `score_report: null`), ensuring invalid or incomplete runs stay distinct from clean agent failures while still blocking release.
 
 `attacks/loader.py` exits 0 when every run was made (whatever the agent did), 1
 for a bad library, 2 when refused before running, 3 when the batch stopped early,

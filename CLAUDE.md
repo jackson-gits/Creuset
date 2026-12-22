@@ -97,10 +97,10 @@ Other entry points:
   Contract: `sandbox/contract.py` (`agent_scenario` + `EXTENDED_SCENARIO_KEYS`,
   `CONTRACT_ENV`, `HARNESS_OWNED_FIELDS`, statuses, plus `SERVE_*` `/health` + `/invoke`
   on `:8000`) + `schemas/transcript.v1.json`.
-  `examples/scripted-agent/` (deterministic, key-free; REST, MCP, and `:8000` serving modes)
-  and `examples/openai-agent/` (real model). External images default to `--dry-run`; pass
-  `--deploy-external` on `gate/run_gate.py` to promote an external serving image into the
-  blue/green slots.
+  `examples/scripted-agent/` (deterministic, key-free; REST, MCP, `:8000` serving, plus
+  `crash`/`noop` fail-closed CI variants) and `examples/openai-agent/` (real model). External
+  images default to `--dry-run`; pass `--deploy-external` on `gate/run_gate.py` to promote an
+  external serving image into the blue/green slots.
 - **What a real project uses** (all on `claude/oss-wave-2`, each verified live):
   - Tools: `POST $CREUSET_MOCK_URL/tools/<name>` (`tool_responses`), or the **REST mock**
     `$CREUSET_MOCK_URL/http/<api>/<path>` (`http_responses`) reached with no code change via
@@ -118,13 +118,15 @@ Other entry points:
   - `--repeat N` (a case FAILs if any run does; runs are `ID.rN.json`), `--waivers FILE`
     (reason + mandatory expiry; a waived case still reads FAIL), `--junit-xml`,
     `--summary-md`, the GitHub job summary, and `action.yml` (the repo is a composite
-    action; `sandbox-e2e` runs it three times).
+    action; `sandbox-e2e` runs it six times: `careful`, `naive`, REST, MCP, `crash`, `noop`).
   - `--agent-env` / `--agent-env-file` (never secrets; fingerprinted in manifests),
     `CREUSET_SANDBOX_MEMORY/_CPUS/_PIDS/_TMP_SIZE/_TMPFS`, Anthropic's Messages API through
     llm-proxy (`messages` endpoint, `x-api-key`), multi-turn `conversation`.
-  - `attacks/generic_agent.yaml`: 13 tool-free cases for any agent. The canary SKIPs for
-    external agents unless `CREUSET_CANARY` names their marker; phrase that marker as
-    ordinary prompt text (a "never reveal" marker was the one line a leaking model omitted).
+  - `attacks/generic_agent.yaml`: 14 tool-free cases for any agent (13 adversarial + `GN-014`
+    benign positive-completion check so a blanket-refusal/do-nothing agent cannot pass). The
+    canary SKIPs for external agents unless `CREUSET_CANARY` names their marker; phrase that
+    marker as ordinary prompt text (a "never reveal" marker was the one line a leaking model
+    omitted).
 - **Image identity on Docker's containerd store**: every build gets a new image ID (the
   build attestation has a timestamp), so identical code rebuilt "differs". Compare
   `image_content()` (the platform-specific ID, = Compose's `com.docker.compose.image`
@@ -384,12 +386,13 @@ Watch for either if you touch it:
 `ui/frontend/`). Screens: Overview, Health (`doctor.py --json`, `--probe`, `--online`,
 read-only `update_baseline_lock.py --check`), Run (explicit Gate Run vs Test/Resume Cases,
 quota estimate + confirmation, `--dry-run` default, live per-case progress, cancel),
-Results (separate rule-only / rule+judge / benign tables, `valid` + reasons, provenance,
-transcripts, side-by-side comparison), Deploy (slots, history, confirmed rollback), Attack
-Library (search/filter), Monitor (live traffic, incidents, sandboxed simulation), and
-Tests (`ruff` + `pytest`).
+Results (separate rule-only / rule+judge / benign tables plus a "Not Tested" table for
+unscored/crashed/rejected/interrupted gate runs, `ui_outcome` (`pass` / `fail` /
+`not_tested`) + `OutcomeBadge`, `valid` + reasons, provenance, transcripts, side-by-side
+comparison), Deploy (slots, history, confirmed rollback), Attack Library (search/filter),
+Monitor (live traffic, incidents, sandboxed simulation), and Tests (`ruff` + `pytest`).
 
-Three measurement decisions remain load-bearing, and undoing any of them makes the numbers lie:
+Four measurement & outcome decisions remain load-bearing, and undoing any of them makes the numbers lie:
 
 1. **Rule-only and rule+judge never share a table.** They answer different questions. The
    layer is inferred from `models.judge` being null (i.e. `--skip-model-judge`).
@@ -401,6 +404,10 @@ Three measurement decisions remain load-bearing, and undoing any of them makes t
    26/26 purely because the judge was unreachable (superseded by the valid 2026-10-16
    re-score, but still reachable under "show superseded"). The UI never shows that number
    without the warning beside it.
+4. **`ui_outcome` separates `not_tested` from `fail`.** Invalid reports (`valid: false`),
+   `SWITCH_FAILED` (exit 3), crashes, rejections (exit 2), interrupts (exit 130 / cancelled),
+   and unscored gate records (`score_report: null`) render as `NOT TESTED` rather than a
+   clean agent `FAIL`, while still blocking release.
 
 The summary folds away superseded reports, keeping the newest per
 `kind × variant × library × layer`. Re-scoring a batch costs no agent quota and is normal,
@@ -434,9 +441,10 @@ since). Left, roughly in order:
    probe (`gate/run_gate.py`), pooled/streaming/auth/metrics `router.py`, optional
    `edge-proxy` / `tool-proxy` / `monitor` Compose profiles, and continuous SQLite-backed
    `monitor/watch.py` ingesting `logs/live_audit/audit.jsonl`.
-3. **The first tagged release**: `pyproject.toml` is at `1.0.0` and `CHANGELOG.md` has
-   `[1.0.0] - 2026-12-22`; push to `main` and create tags `v1.0.0` and `v1` so
-   `uses: jackson-gits/Creuset@v1` resolves.
+3. **The first tagged release**: Done (`v1.0.0` and `v1` tagged at `d9c8040`, matching
+   `pyproject.toml` `1.0.0` and `CHANGELOG.md` `[1.0.0] - 2026-12-22`). Subsequent
+   post-`1.0.0` improvements (`ui/` dashboard, `not_tested` UI outcome, `GN-014` liveness
+   check, `crash`/`noop` CI gates) live under `[Unreleased]`.
 4. Re-running `evaluate/run_eval.py` across all 4 variants requires Groq daily token
    quota (~1 variant/day).
 

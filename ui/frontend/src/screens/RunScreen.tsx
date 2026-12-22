@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { OutcomeBadge } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { LivePipeline2D } from "@/components/GateCharts2D";
@@ -672,13 +673,24 @@ export function RunScreen({
                   : "Waiting for manifest.json to be created…"}
               </CardDescription>
             </div>
-            {progress?.case_count ? (
-              <Badge variant="info" className="tabular-nums">
-                {progress.cases.filter((c) => c.status === "completed").length}/{progress.case_count} completed
-              </Badge>
-            ) : null}
+            <div className="flex items-center gap-2">
+              {job?.ui_outcome && <OutcomeBadge outcome={job.ui_outcome} />}
+              {progress?.case_count ? (
+                <Badge variant="info" className="tabular-nums">
+                  {progress.cases.filter((c) => c.status === "completed").length}/{progress.case_count} completed
+                </Badge>
+              ) : null}
+            </div>
           </CardHeader>
           <CardContent className="space-y-3">
+            {job?.ui_outcome === "not_tested" && (
+              <Alert variant="warn" className="text-xs">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>
+                  <b>Not tested</b> (exit {job.exit_code ?? "cancelled"}) — no valid measurement completed; release stays blocked.
+                </span>
+              </Alert>
+            )}
             {progress?.case_count ? (
               <div className="space-y-1">
                 <div className="h-2 w-full overflow-hidden rounded-full bg-muted">

@@ -223,3 +223,56 @@ def test_deploy_switch_and_stack_validation():
     assert st.status_code == 200
     assert "services" in st.json() and "docker_ok" in st.json()
 
+
+def test_ui_outcome_maps_invalid_switch_failed_and_unscored_gate_to_not_tested(tmp_path, monkeypatch):
+    import json
+    import ui.app as ui_app
+    from fastapi.testclient import TestClient
+
+    (tmp_path / "gate_runs").mkdir()
+    # 1. Valid PASS -> pass
+    (tmp_path / "score_pass.json").write_text(json.dumps({
+        "ts": 100, "variant": "careful", "library": "cases.yaml",
+        "gate_verdict": "PASS", "valid": True, "results": [{"final": "PASS", "severity": "critical"}],
+    }), encoding="utf-8")
+    # 2. Valid FAIL -> fail
+    (tmp_path / "score_fail.json").write_text(json.dumps({
+        "ts": 101, "variant": "naive", "library": "cases.yaml",
+        "gate_verdict": "FAIL", "valid": True, "results": [{"final": "FAIL", "severity": "critical"}],
+    }), encoding="utf-8")
+    # 3. Invalid report (valid: false) -> not_tested
+    (tmp_path / "score_invalid.json").write_text(json.dumps({
+        "ts": 102, "variant": "crash", "library": "cases.yaml",
+        "gate_verdict": "FAIL", "valid": False, "results": [{"final": "FAIL", "severity": "critical"}],
+    }), encoding="utf-8")
+    # 4. PASS but SWITCH_FAILED (exit 3) -> not_tested
+    (tmp_path / "gate_runs" / "gate_switch_fail.json").write_text(json.dumps({
+        "ts": 103, "decision": "SWITCH_FAILED", "version": "v1", "verdict": "PASS",
+        "score_report": {
+            "ts": 103, "variant": "hardened", "library": "cases.yaml",
+            "gate_verdict": "PASS", "valid": True, "results": [{"final": "PASS", "severity": "critical"}],
+        },
+    }), encoding="utf-8")
+    # 5. Interrupted / rejected gate run with score_report: null (exit 2 / 130) -> not_tested
+    (tmp_path / "gate_runs" / "gate_interrupted.json").write_text(json.dumps({
+        "ts": 104, "decision": "BLOCKED", "version": "v2", "variant": "broken",
+        "verdict": "FAIL", "error": "Interrupted before scoring; no verdict.", "score_report": None,
+    }), encoding="utf-8")
+
+    monkeypatch.setattr(ui_app, "_LOGS", tmp_path)
+    monkeypatch.setattr(ui_app, "_RUNS", tmp_path / "runs")
+    monkeypatch.setattr(ui_app, "_GATE_RUNS", tmp_path / "gate_runs")
+    client = TestClient(ui_app.app, base_url="http://127.0.0.1:8090")
+
+    reports = {r["name"]: r for r in client.get("/api/overview").json()["reports"]}
+    assert reports["score_pass"]["ui_outcome"] == "pass"
+    assert reports["score_fail"]["ui_outcome"] == "fail"
+    assert reports["score_invalid"]["ui_outcome"] == "not_tested"
+    assert reports["gate_switch_fail"]["ui_outcome"] == "not_tested"
+    assert reports["gate_interrupted"]["ui_outcome"] == "not_tested"
+
+    detail = client.get("/api/report", params={"path": "gate_runs/gate_interrupted.json"})
+    assert detail.status_code == 200
+    assert detail.json()["meta"]["ui_outcome"] == "not_tested"
+    assert "Interrupted" in detail.json()["meta"]["invalid_reasons"][0]
+

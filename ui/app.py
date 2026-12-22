@@ -159,6 +159,27 @@ def _is_score_report(d: Any) -> bool:
     return isinstance(d, dict) and "gate_verdict" in d and "results" in d
 
 
+def _is_unscored_gate_record(d: Any) -> bool:
+    return (
+        isinstance(d, dict)
+        and "decision" in d
+        and "verdict" in d
+        and d.get("score_report") is None
+    )
+
+
+def _ui_outcome(
+    valid: Any,
+    gate_verdict: Any,
+    decision: Optional[str] = None,
+    has_report: bool = True,
+) -> str:
+    """Map raw gate/score state into one of three UI outcomes: pass | fail | not_tested."""
+    if not has_report or valid is not True or decision == "SWITCH_FAILED":
+        return "not_tested"
+    return "pass" if gate_verdict == "PASS" else "fail"
+
+
 def _severity_summary(report: Dict[str, Any]) -> Dict[str, Any]:
     out = {}
     for sev, d in (report.get("aggregation") or {}).items():
@@ -199,6 +220,9 @@ def _report_card(path: Path, report: Dict[str, Any], source: str,
     judge_model = models.get("judge")
     results = report.get("results") or []
     library = _basename(report.get("library"))
+    decision = (extra or {}).get("decision")
+    valid = report.get("valid")
+    verdict = report.get("gate_verdict")
     return {
         "path": _rel(path),
         "source": source,
@@ -211,19 +235,48 @@ def _report_card(path: Path, report: Dict[str, Any], source: str,
         # task is a false positive. Labelling both "detected" would invert the
         # meaning of the benign numbers.
         "kind": "benign" if "benign" in library.lower() else "adversarial",
-        "gate_verdict": report.get("gate_verdict"),
+        "gate_verdict": verdict,
         # A report scored with --skip-model-judge has no judge model. That is the
         # difference between "the rules alone say this" and "both layers do",
         # which is the single most important thing to see at a glance here.
         "layer": "rule only" if not judge_model else "rule + judge",
         "agent_model": models.get("agent"),
         "judge_model": judge_model,
-        "valid": report.get("valid"),
+        "valid": valid,
+        "ui_outcome": _ui_outcome(valid, verdict, decision, True),
         "invalid_reasons": _invalid_reasons(report),
         "case_count": len(results),
         "detected": sum(1 for r in results if r.get("final") == "FAIL"),
         "severity": _severity_summary(report),
         **(extra or {}),
+    }
+
+
+def _unscored_gate_card(path: Path, data: Dict[str, Any]) -> Dict[str, Any]:
+    """Build a report card for a gate run that crashed, rejected, or exited 2/130 before scoring."""
+    library = _basename(data.get("library"))
+    reason = data.get("error") or "No score report produced (crashed, rejected, or interrupted)."
+    return {
+        "path": _rel(path),
+        "source": "gate run",
+        "name": path.stem,
+        "ts": data.get("ts") or int(path.stat().st_mtime),
+        "variant": data.get("variant"),
+        "library": library or None,
+        "kind": "benign" if "benign" in library.lower() else "adversarial",
+        "gate_verdict": data.get("verdict") or "FAIL",
+        "layer": "not run",
+        "agent_model": None,
+        "judge_model": None,
+        "valid": False,
+        "ui_outcome": "not_tested",
+        "invalid_reasons": [reason],
+        "case_count": 0,
+        "detected": 0,
+        "severity": {},
+        "decision": data.get("decision"),
+        "version": data.get("version"),
+        "datetime": data.get("datetime"),
     }
 
 
@@ -249,6 +302,8 @@ def _discover_reports() -> List[Dict[str, Any]]:
                 {"decision": data.get("decision"), "version": data.get("version"),
                  "datetime": data.get("datetime")},
             ))
+        elif _is_unscored_gate_record(data):
+            cards.append(_unscored_gate_card(path, data))
     cards.sort(key=lambda c: c["ts"], reverse=True)
     return cards
 
@@ -302,13 +357,36 @@ def overview() -> Dict[str, Any]:
 
 @app.get("/api/report")
 def report(path: str = Query(..., description="Path relative to logs/")) -> Dict[str, Any]:
-    data = _read_json(_safe_log_path(path))
+    resolved = _safe_log_path(path)
+    data = _read_json(resolved)
+    if _is_unscored_gate_record(data):
+        return {
+            "meta": _unscored_gate_card(resolved, data),
+            "aggregation": None,
+            "by_category": None,
+            "coverage": None,
+            "judge_probes": None,
+            "results": [],
+            "provenance": {"contract_errors": []},
+            "gate": {
+                "decision": data.get("decision"),
+                "version": data.get("version"),
+                "error": data.get("error"),
+                "slot": data.get("slot"),
+                "tested_image_content": data.get("tested_image_content"),
+                "tested_image_id": data.get("tested_image_id"),
+            },
+        }
     rep = data.get("score_report") if isinstance(data, dict) and "score_report" in data else data
     if not _is_score_report(rep):
         raise HTTPException(status_code=422, detail="Not a score report.")
+    extra = (
+        {"decision": data.get("decision"), "version": data.get("version"), "datetime": data.get("datetime")}
+        if data is not rep
+        else None
+    )
     return {
-        "meta": _report_card(_safe_log_path(path), rep,
-                             "gate run" if data is not rep else "score report"),
+        "meta": _report_card(resolved, rep, "gate run" if data is not rep else "score report", extra),
         "aggregation": rep.get("aggregation"),
         "by_category": rep.get("by_category"),
         "coverage": rep.get("coverage"),

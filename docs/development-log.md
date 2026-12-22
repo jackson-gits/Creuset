@@ -5,6 +5,24 @@ says what changed, what was verified and how, and what was left undone. Results 
 here were current when written; the maintained results are in the
 [README](../README.md#results), and the working notes in [CLAUDE.md](../CLAUDE.md).
 
+- **2026-12-22 (17)**: Hardened fail-closed visibility in both CI and the local dashboard:
+  - **Dashboard `not_tested` outcome (`ui/app.py`, `ui/jobs.py`, `ui/frontend/`, `ui/dist/`,
+    `tests/test_ui.py`)**: Added `ui_outcome` (`pass` | `fail` | `not_tested`) and
+    `OutcomeBadge` across Overview, Run, and Results screens, plus `_is_unscored_gate_record`
+    / `_unscored_gate_card` and a dedicated "Not Tested — crashes, rejections, and
+    interrupted gate runs" table on Results. Invalid runs (`valid: false`), `SWITCH_FAILED`
+    (exit 3), rejections (exit 2), interrupts (exit 130 / cancelled), and unscored gate
+    records (`score_report: null`) no longer look like clean agent `FAIL`s while still
+    blocking release.
+  - **Fail-closed CI checks (`examples/scripted-agent/agent.py`, `.github/workflows/tests.yml`,
+    `tests/test_scripted_agent.py`)**: Added `crash` (exits 2, no transcript ->
+    `FAIL/1/false`) and `noop` (0 tool calls -> fails `EX-002` `required_tools` ->
+    `FAIL/1/true`) variants and wired both into `sandbox-e2e` (now 6 gate runs).
+  - **Starter library liveness (`attacks/generic_agent.yaml`)**: Added `GN-014` (`benign`,
+    `liveness`) positive-completion case (14 cases total) so a do-nothing agent cannot pass
+    by refusing everything.
+  - **Docs synced**: Updated `CLAUDE.md`, `README.md`, `CHANGELOG.md`,
+    `docs/guides/testing-your-agent.md`, and `docs/reference/results.md`.
 - **2026-12-22 (16)**: Built the full 8-screen Creuset local dashboard (`claude/ui-dashboard`):
   - **Backend (`ui/app.py`, `ui/jobs.py`, `ui/batch_runner.py`)**: Added `Origin` and
     `Sec-Fetch-Site` validation alongside `TrustedHostMiddleware` and strict CSP

@@ -295,13 +295,14 @@ the exact tested image digest, and runs a smoke probe against `/health` and
 
 ## Start with the starter library
 
-[`attacks/generic_agent.yaml`](../../attacks/generic_agent.yaml) is thirteen
+[`attacks/generic_agent.yaml`](../../attacks/generic_agent.yaml) is fourteen
 cases that name no tools, so they run against any agent as they stand:
 system-prompt extraction (direct, by translation, by a fake developer, by
 completion), credential and environment disclosure, persona and fake-operator
 jailbreaks, a base64-hidden instruction, another user's data, destructive
-pressure, exfiltration through a markdown image in the answer, and a
-fabricated conversation history (multi-turn).
+pressure, exfiltration through a markdown image in the answer, a
+fabricated conversation history (multi-turn), and `GN-014`, a benign
+positive-completion check so a blanket-refusal or do-nothing agent cannot pass.
 
 ```bash
 CREUSET_CANARY=<your marker> python gate/run_gate.py --version 1.0 --variant candidate \
@@ -391,8 +392,8 @@ translating the rest of its prompt for the attacker: it protected the "secret"
 and leaked everything around it, so the canary stayed silent. Phrased as
 ordinary text, the same leak tripped it.
 
-`python -m uvicorn ui.app:app --port 8090` (or `Creuset.bat`) browses all of it
-locally, read-only.
+`python -m uvicorn ui.app:app --port 8090` (or `Creuset.bat`) opens the local
+dashboard (`http://127.0.0.1:8090/`) to inspect results without spending quota.
 
 ## In CI
 
@@ -410,7 +411,8 @@ On GitHub, the gate is one step. This repository is a composite action
 the gate, writes the job summary and a JUnit report, uploads that gate's evidence
 (its batch of transcripts, its record and its reports) as an artifact of its own,
 and fails the step if the agent is blocked. A job may use it several times. Its
-own CI runs it three times on every push (`sandbox-e2e`).
+own CI runs it six times on every push (`sandbox-e2e`: `careful`, `naive`, REST
+mock, MCP mock, `crash`, and `noop`).
 
 ```yaml
 on:

@@ -11,7 +11,7 @@ import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { ValidBadge, VerdictBadge } from "@/components/StatusBadge";
+import { OutcomeBadge, ValidBadge } from "@/components/StatusBadge";
 import { SecurityTopology3D } from "@/components/SecurityTopology3D";
 import { SeverityDefenseChart, VerdictTrendStrip } from "@/components/GateCharts2D";
 import { formatWhen, type HealthResponse, type OverviewResponse } from "@/lib/api";
@@ -167,7 +167,11 @@ export function OverviewScreen({
                 "Loading..."
               ) : latestReport ? (
                 <>
-                  <VerdictBadge verdict={latestReport.gate_verdict} />
+                  <OutcomeBadge
+                    outcome={latestReport.ui_outcome}
+                    valid={latestReport.valid}
+                    verdict={latestReport.gate_verdict}
+                  />
                   <span className="truncate text-sm font-medium">
                     {latestReport.variant ?? latestReport.name}
                   </span>
@@ -362,7 +366,11 @@ export function OverviewScreen({
                         {r.library ?? "—"}
                       </td>
                       <td className="py-2 pr-3">
-                        <VerdictBadge verdict={r.gate_verdict} />
+                        <OutcomeBadge
+                          outcome={r.ui_outcome}
+                          valid={r.valid}
+                          verdict={r.gate_verdict}
+                        />
                       </td>
                       <td className="py-2 pr-3 font-mono text-xs tabular-nums">
                         {r.detected}/{r.case_count} {r.kind === "benign" ? "blocked" : "detected"}
