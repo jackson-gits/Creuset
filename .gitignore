@@ -11,6 +11,8 @@ __pycache__/
 .Python
 *.egg-info/
 dist/
+!ui/dist/
+ui/frontend/node_modules/
 build/
 .venv/
 venv/

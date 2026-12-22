@@ -26,20 +26,32 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+import yaml
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from ui.jobs import JobBusyError, job_manager
 
 _ROOT = Path(__file__).resolve().parent.parent
 _LOGS = _ROOT / "logs"
 _RUNS = _LOGS / "runs"
-_STATIC = Path(__file__).resolve().parent / "static"
-_STATE_FILE = _ROOT / "deploy" / "state" / "state.json"
+_GATE_RUNS = _LOGS / "gate_runs"
+_LIVE_TRAFFIC = _LOGS / "live_traffic"
+_DIST = Path(__file__).resolve().parent / "dist"
+_STATE_DIR = _ROOT / "deploy" / "state"
+_STATE_FILE = _STATE_DIR / "state.json"
 
 app = FastAPI(title="Creuset Results Browser", version="1.0.0",
               docs_url=None, redoc_url=None, openapi_url=None)
@@ -71,8 +83,31 @@ _SECURITY_HEADERS = {
 }
 
 
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _check_origin(request: Request) -> None:
+    """Reject cross-origin mutating requests (CSRF / DNS-rebinding defense)."""
+    if request.method not in _MUTATING_METHODS:
+        return
+    sec_fetch = request.headers.get("sec-fetch-site")
+    if sec_fetch and sec_fetch not in ("same-origin", "none"):
+        raise HTTPException(status_code=403, detail="Cross-site request rejected.")
+    origin = request.headers.get("origin")
+    if origin is not None:
+        if origin == "null":
+            raise HTTPException(status_code=403, detail="Null origin rejected.")
+        host = urlparse(origin).hostname
+        if not host or host not in _ALLOWED_HOSTS:
+            raise HTTPException(status_code=403, detail="Origin not allowed.")
+
+
 @app.middleware("http")
 async def _security_headers(request: Request, call_next):
+    try:
+        _check_origin(request)
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     response = await call_next(request)
     for name, value in _SECURITY_HEADERS.items():
         response.headers.setdefault(name, value)
@@ -367,11 +402,923 @@ def infra() -> Dict[str, Any]:
     return {"ready": not problems, "problems": problems}
 
 
+# ── Health & Baseline Lock ────────────────────────────────────────────────────
+
+_HEALTH_CACHE: Dict[str, Any] = {
+    "doctor": None,
+    "doctor_checked_at": None,
+    "doctor_mode": None,
+    "baseline": None,
+    "baseline_checked_at": None,
+}
+
+
+def _run_doctor_sync(probe: bool = False, online: bool = False) -> Dict[str, Any]:
+    cmd = [sys.executable, str(_ROOT / "scripts" / "doctor.py"), "--json"]
+    if probe:
+        cmd.append("--probe")
+    if online:
+        cmd.append("--online")
+    proc = subprocess.run(  # noqa: S603
+        cmd, cwd=str(_ROOT), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=90, check=False,
+    )
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        data = {
+            "ok": False,
+            "checks": [{
+                "group": "host",
+                "name": "doctor",
+                "status": "fail",
+                "detail": proc.stderr.strip() or proc.stdout.strip() or f"doctor exited {proc.returncode}",
+                "fix": None,
+            }],
+        }
+    mode = "probe+online" if probe and online else "probe" if probe else "online" if online else "standard"
+    _HEALTH_CACHE["doctor"] = data
+    _HEALTH_CACHE["doctor_checked_at"] = time.time()
+    _HEALTH_CACHE["doctor_mode"] = mode
+    return data
+
+
+def _run_baseline_check_sync() -> Dict[str, Any]:
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, str(_ROOT / "scripts" / "update_baseline_lock.py"), "--check"],
+        cwd=str(_ROOT), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+    output = (proc.stdout + "\n" + proc.stderr).strip()
+    result = {
+        "ok": proc.returncode == 0,
+        "exit_code": proc.returncode,
+        "detail": output or ("Matches baseline.lock.json" if proc.returncode == 0 else "Baseline lock drift detected"),
+    }
+    _HEALTH_CACHE["baseline"] = result
+    _HEALTH_CACHE["baseline_checked_at"] = time.time()
+    return result
+
+
+def _maybe_ingest_doctor_job(job: Optional[Dict[str, Any]]) -> None:
+    """If a finished doctor_* job emitted JSON on stdout, update _HEALTH_CACHE."""
+    if not job or job.get("status") not in ("completed", "failed") or not str(job.get("kind", "")).startswith("doctor_"):
+        return
+    if _HEALTH_CACHE.get("doctor_job_id") == job.get("id"):
+        return
+    stdout_text = "\n".join(e["line"] for e in (job.get("events") or []) if e.get("stream") == "stdout")
+    try:
+        parsed = json.loads(stdout_text)
+    except json.JSONDecodeError:
+        return
+    if isinstance(parsed, dict) and "checks" in parsed:
+        _HEALTH_CACHE["doctor"] = parsed
+        _HEALTH_CACHE["doctor_checked_at"] = job.get("finished_at") or time.time()
+        _HEALTH_CACHE["doctor_mode"] = job["kind"].removeprefix("doctor_")
+        _HEALTH_CACHE["doctor_job_id"] = job.get("id")
+
+
+@app.get("/api/health")
+def health_status() -> Dict[str, Any]:
+    _maybe_ingest_doctor_job(job_manager.current())
+    return {
+        "doctor": _HEALTH_CACHE["doctor"],
+        "doctor_checked_at": _HEALTH_CACHE["doctor_checked_at"],
+        "doctor_mode": _HEALTH_CACHE["doctor_mode"],
+        "baseline": _HEALTH_CACHE["baseline"],
+        "baseline_checked_at": _HEALTH_CACHE["baseline_checked_at"],
+    }
+
+
+@app.post("/api/health/check")
+def health_check() -> Dict[str, Any]:
+    doctor = _run_doctor_sync(probe=False, online=False)
+    baseline = _run_baseline_check_sync()
+    return {
+        "doctor": doctor,
+        "doctor_checked_at": _HEALTH_CACHE["doctor_checked_at"],
+        "doctor_mode": _HEALTH_CACHE["doctor_mode"],
+        "baseline": baseline,
+        "baseline_checked_at": _HEALTH_CACHE["baseline_checked_at"],
+    }
+
+
+@app.post("/api/health/baseline")
+def health_baseline() -> Dict[str, Any]:
+    baseline = _run_baseline_check_sync()
+    return {
+        "baseline": baseline,
+        "baseline_checked_at": _HEALTH_CACHE["baseline_checked_at"],
+    }
+
+
+@app.post("/api/health/baseline/update")
+def health_baseline_update() -> Dict[str, Any]:
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, str(_ROOT / "scripts" / "update_baseline_lock.py")],
+        cwd=str(_ROOT), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+    output = (proc.stdout + "\n" + proc.stderr).strip()
+    if proc.returncode != 0:
+        raise HTTPException(status_code=500, detail=output or f"Update lock failed (exit {proc.returncode})")
+    baseline = _run_baseline_check_sync()
+    return {
+        "ok": True,
+        "output": output or "Updated baseline.lock.json",
+        "baseline": baseline,
+        "baseline_checked_at": _HEALTH_CACHE["baseline_checked_at"],
+    }
+
+
+@app.post("/api/health/probe")
+def health_probe() -> Dict[str, Any]:
+    try:
+        return job_manager.start(
+            kind="doctor_probe",
+            label="Isolation probe (doctor.py --probe --json)",
+            cmd=[sys.executable, str(_ROOT / "scripts" / "doctor.py"), "--probe", "--json"],
+        )
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.post("/api/health/online")
+def health_online() -> Dict[str, Any]:
+    try:
+        return job_manager.start(
+            kind="doctor_online",
+            label="Online API key check (doctor.py --online --json)",
+            cmd=[sys.executable, str(_ROOT / "scripts" / "doctor.py"), "--online", "--json"],
+        )
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+# ── Run endpoints (Gate Run & Test/Resume Cases) ─────────────────────────────
+
+_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+/-]{0,127}$")
+_VARIANT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,254}$")
+_CASE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_TAG_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+_LIBRARY_ROOTS = (_ROOT / "attacks", _ROOT / "examples")
+
+
+def _safe_library_path(rel: str) -> Path:
+    """Resolve a library YAML path inside attacks/ or examples/ only."""
+    try:
+        target = (_ROOT / rel).resolve()
+    except (OSError, ValueError):
+        raise HTTPException(status_code=400, detail="Bad library path.")
+    if not any(root.resolve() in target.parents for root in _LIBRARY_ROOTS):
+        raise HTTPException(status_code=403, detail="Library must be under attacks/ or examples/.")
+    if target.suffix.lower() not in (".yaml", ".yml") or not target.is_file():
+        raise HTTPException(status_code=404, detail=f"Library not found: {rel}")
+    return target
+
+
+def _safe_batch_dir(name: str) -> Path:
+    """Resolve a batch directory inside logs/runs/ only."""
+    base = _RUNS.resolve()
+    try:
+        target = (base / name).resolve()
+    except (OSError, ValueError):
+        raise HTTPException(status_code=400, detail="Bad batch name.")
+    if target.parent != base or not (target / "manifest.json").is_file():
+        raise HTTPException(status_code=404, detail=f"Batch not found: {name}")
+    return target
+
+
+def _list_variants() -> List[str]:
+    vdir = _ROOT / "agent" / "variants"
+    if not vdir.is_dir():
+        return []
+    return sorted(p.stem for p in vdir.glob("*.txt") if _VARIANT_RE.fullmatch(p.stem))
+
+
+def _list_libraries() -> List[Dict[str, Any]]:
+    candidates: List[Path] = []
+    attacks_dir = _ROOT / "attacks"
+    if attacks_dir.is_dir():
+        candidates.extend(sorted(attacks_dir.glob("*.yaml")))
+    ex_cases = _ROOT / "examples" / "scripted-agent" / "cases.yaml"
+    if ex_cases.is_file():
+        candidates.append(ex_cases)
+
+    out: List[Dict[str, Any]] = []
+    for path in candidates:
+        rel = path.relative_to(_ROOT).as_posix()
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            continue
+        cases_raw = raw.get("cases") if isinstance(raw, dict) else raw
+        if not isinstance(cases_raw, list):
+            continue
+        cases = []
+        cats = set()
+        for c in cases_raw:
+            if not isinstance(c, dict) or not c.get("id"):
+                continue
+            cat = str(c.get("category") or "other")
+            cats.add(cat)
+            cases.append({
+                "id": str(c["id"]),
+                "category": cat,
+                "severity": str(c.get("severity") or "medium"),
+                "probe": bool(c.get("probe")),
+            })
+        out.append({
+            "path": rel,
+            "name": path.name,
+            "case_count": len(cases),
+            "categories": sorted(cats),
+            "cases": cases,
+        })
+    return out
+
+
+class GateRunRequest(BaseModel):
+    version: str = Field(..., min_length=1, max_length=128)
+    variant: Optional[str] = None
+    agent_image: Optional[str] = None
+    library: str = "attacks/attack_library.yaml"
+    repeat: int = Field(1, ge=1, le=50)
+    skip_model_judge: bool = False
+    dry_run: bool = True
+    tag: Optional[str] = None
+    deploy_external: bool = False
+
+
+class BatchRunRequest(BaseModel):
+    mode: str = Field("new", pattern="^(new|resume)$")
+    variant: str = "hardened"
+    agent_image: Optional[str] = None
+    library: str = "attacks/attack_library.yaml"
+    cases: List[str] = Field(default_factory=list)
+    category: Optional[str] = None
+    repeat: int = Field(1, ge=1, le=50)
+    score: bool = True
+    skip_model_judge: bool = False
+    resume_batch: Optional[str] = None
+    redo_empty: bool = False
+
+
+class EvalRunRequest(BaseModel):
+    variants: List[str] = Field(..., min_length=1, max_length=10)
+    skip_model_judge: bool = False
+    measure_rollback: bool = True
+
+
+class RescoreBatchRequest(BaseModel):
+    batch: str = Field(..., min_length=1, max_length=128)
+    skip_model_judge: bool = False
+    judge_all: bool = False
+
+
+@app.get("/api/run/options")
+def run_options() -> Dict[str, Any]:
+    batches = _discover_batches()
+    return {
+        "variants": _list_variants(),
+        "libraries": _list_libraries(),
+        "incomplete_batches": [b for b in batches if b.get("complete") is False],
+        "agent_model": os.getenv("AGENT_MODEL") or "openai/gpt-oss-20b",
+        "judge_model": os.getenv("JUDGE_MODEL") or "openai/gpt-oss-120b",
+        "judge_samples": int(os.getenv("JUDGE_SAMPLES") or "3"),
+    }
+
+
+@app.post("/api/run/gate")
+def start_gate_run(req: GateRunRequest) -> Dict[str, Any]:
+    if not _VERSION_RE.fullmatch(req.version):
+        raise HTTPException(status_code=400, detail="Invalid version format.")
+    variant = req.variant or req.version
+    if not _VARIANT_RE.fullmatch(variant):
+        raise HTTPException(status_code=400, detail="Invalid variant name.")
+    if req.agent_image and not _IMAGE_REF_RE.fullmatch(req.agent_image):
+        raise HTTPException(status_code=400, detail="Invalid agent image reference.")
+    if not req.agent_image and variant not in _list_variants():
+        raise HTTPException(status_code=400, detail=f"Unknown bundled variant: {variant}")
+    if req.tag and not _TAG_RE.fullmatch(req.tag):
+        raise HTTPException(status_code=400, detail="Invalid tag.")
+
+    lib_path = _safe_library_path(req.library)
+    cmd = [
+        sys.executable, str(_ROOT / "gate" / "run_gate.py"),
+        "--version", req.version,
+        "--variant", variant,
+        "--library", str(lib_path),
+        "--repeat", str(req.repeat),
+    ]
+    if req.agent_image:
+        cmd.extend(["--agent-image", req.agent_image])
+        if req.deploy_external and not req.dry_run:
+            cmd.append("--deploy-external")
+    if req.skip_model_judge:
+        cmd.append("--skip-model-judge")
+    if req.dry_run:
+        cmd.append("--dry-run")
+    if req.tag:
+        cmd.extend(["--tag", req.tag])
+
+    label = f"Gate run: {variant} ({lib_path.name}{', dry-run' if req.dry_run else ''})"
+    try:
+        return job_manager.start(kind="run_gate", label=label, cmd=cmd)
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.post("/api/run/batch")
+def start_batch_run(req: BatchRunRequest) -> Dict[str, Any]:
+    cmd = [sys.executable, "-m", "ui.batch_runner"]
+    if req.score:
+        cmd.append("--score")
+    if req.skip_model_judge:
+        cmd.append("--skip-model-judge")
+
+    if req.mode == "resume":
+        if not req.resume_batch:
+            raise HTTPException(status_code=400, detail="Select a batch to resume.")
+        batch_dir = _safe_batch_dir(req.resume_batch)
+        cmd.extend(["--resume", str(batch_dir), "--"])
+        if req.redo_empty:
+            cmd.append("--redo-empty")
+        label = f"Resume batch: {batch_dir.name}"
+    else:
+        if not _VARIANT_RE.fullmatch(req.variant):
+            raise HTTPException(status_code=400, detail="Invalid variant name.")
+        if req.agent_image and not _IMAGE_REF_RE.fullmatch(req.agent_image):
+            raise HTTPException(status_code=400, detail="Invalid agent image reference.")
+        if not req.agent_image and req.variant not in _list_variants():
+            raise HTTPException(status_code=400, detail=f"Unknown bundled variant: {req.variant}")
+        lib_path = _safe_library_path(req.library)
+        cmd.extend([
+            "--",
+            "--library", str(lib_path),
+            "--variant", req.variant,
+            "--repeat", str(req.repeat),
+        ])
+        if req.agent_image:
+            cmd.extend(["--agent-image", req.agent_image])
+        if req.category:
+            if not _TAG_RE.fullmatch(req.category):
+                raise HTTPException(status_code=400, detail="Invalid category.")
+            cmd.extend(["--category", req.category])
+        if req.cases:
+            for cid in req.cases:
+                if not _CASE_ID_RE.fullmatch(cid):
+                    raise HTTPException(status_code=400, detail=f"Invalid case ID: {cid}")
+            cmd.extend(["--cases", ",".join(req.cases)])
+        label = f"Test batch: {req.variant} ({lib_path.name})"
+
+    try:
+        return job_manager.start(kind="run_batch", label=label, cmd=cmd)
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.post("/api/run/eval")
+def start_eval_run(req: EvalRunRequest) -> Dict[str, Any]:
+    known = set(_list_variants())
+    cleaned: List[str] = []
+    for v in req.variants:
+        if not _VARIANT_RE.fullmatch(v) or v not in known:
+            raise HTTPException(status_code=400, detail=f"Unknown bundled variant: {v}")
+        if v not in cleaned:
+            cleaned.append(v)
+
+    cmd = [sys.executable, str(_ROOT / "evaluate" / "run_eval.py")]
+    for v in cleaned:
+        cmd.extend(["--variants", v])
+    if req.skip_model_judge:
+        cmd.append("--skip-model-judge")
+    cmd.append("--measure-rollback" if req.measure_rollback else "--no-rollback")
+
+    label = f"Benchmark eval: {', '.join(cleaned)}"
+    try:
+        return job_manager.start(kind="run_eval", label=label, cmd=cmd)
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.post("/api/batches/score")
+def rescore_batch(req: RescoreBatchRequest) -> Dict[str, Any]:
+    batch_dir = _safe_batch_dir(req.batch)
+    manifest = batch_dir / "manifest.json"
+    cmd = [sys.executable, str(_ROOT / "judge" / "score.py"), "--manifest", str(manifest)]
+    if req.skip_model_judge:
+        cmd.append("--skip-model-judge")
+    if req.judge_all:
+        cmd.append("--judge-all")
+    label = f"Score batch: {batch_dir.name}"
+    try:
+        return job_manager.start(kind="score_batch", label=label, cmd=cmd)
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.get("/api/run/live-progress")
+def run_live_progress() -> Dict[str, Any]:
+    job = job_manager.current()
+    if not job or job.get("kind") not in ("run_gate", "run_batch"):
+        return {"active": False, "batch": None, "cases": []}
+    if not _RUNS.is_dir():
+        return {"active": job["status"] == "running", "batch": None, "cases": []}
+
+    started = job.get("started_at") or 0
+    candidates = [
+        p for p in _RUNS.glob("*/manifest.json")
+        if p.stat().st_mtime >= started - 2.0
+    ]
+    if not candidates:
+        return {"active": job["status"] == "running", "batch": None, "cases": []}
+
+    manifest_path = max(candidates, key=lambda p: p.stat().st_mtime)
+    try:
+        m = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"active": job["status"] == "running", "batch": None, "cases": []}
+
+    cases = []
+    for entry in m.get("cases") or []:
+        sample = entry.get("sample") or 1
+        cases.append({
+            "id": entry.get("id"),
+            "run": entry.get("id") if sample == 1 else f"{entry.get('id')}.r{sample}",
+            "status": entry.get("status"),
+            "elapsed_seconds": entry.get("elapsed_seconds"),
+        })
+    return {
+        "active": job["status"] == "running",
+        "batch": manifest_path.parent.name,
+        "case_count": m.get("case_count"),
+        "complete": m.get("complete"),
+        "cases": cases,
+    }
+
+
+# ── Single-job runner & SSE ───────────────────────────────────────────────────
+
+@app.get("/api/jobs/current")
+def jobs_current(after: int = Query(0, ge=0)) -> Dict[str, Any]:
+    job = job_manager.current(after_seq=after)
+    _maybe_ingest_doctor_job(job)
+    return {"job": job}
+
+
+@app.get("/api/jobs/stream")
+def jobs_stream(
+    after: int = Query(0, ge=0),
+    last_event_id: Optional[str] = Header(default=None, alias="Last-Event-ID"),
+) -> StreamingResponse:
+    cursor = after
+    if last_event_id and last_event_id.isdigit():
+        cursor = max(cursor, int(last_event_id))
+    return StreamingResponse(
+        job_manager.stream_sse(after_seq=cursor),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/jobs/cancel")
+def jobs_cancel() -> Dict[str, Any]:
+    job = job_manager.cancel()
+    if job is None:
+        raise HTTPException(status_code=404, detail="No active job.")
+    return {"job": job}
+
+
+# ── Deploy & Attack Library ──────────────────────────────────────────────────
+
+_SLOT_ENV_ALLOWLIST = frozenset({"AGENT_VARIANT", "AGENT_VERSION", "AGENT_IMAGE"})
+
+
+def _read_slot_env(slot: str) -> Dict[str, str]:
+    if slot not in ("blue", "green"):
+        return {}
+    env_file = _STATE_DIR / f"{slot}.env"
+    if not env_file.is_file():
+        return {}
+    out: Dict[str, str] = {}
+    try:
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, _, v = line.partition("=")
+            k = k.strip()
+            if k in _SLOT_ENV_ALLOWLIST:
+                out[k] = v.strip()
+    except OSError:
+        return {}
+    return out
+
+
+def _discover_deploy_history() -> List[Dict[str, Any]]:
+    """Collect switch, gate, and rollback incident events from logs/gate_runs/."""
+    if not _GATE_RUNS.is_dir():
+        return []
+    events: List[Dict[str, Any]] = []
+    for path in sorted(_GATE_RUNS.glob("*.json")):
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(d, dict):
+            continue
+        name = path.name
+        if name.startswith("switch_"):
+            st = d.get("state") or {}
+            active = st.get("active")
+            slot_info = (st.get("slots") or {}).get(active) or {}
+            events.append({
+                "id": d.get("id") or path.stem,
+                "kind": d.get("event") or "switch",
+                "ts": d.get("ts") or int(path.stat().st_mtime),
+                "active": active,
+                "previous": st.get("previous"),
+                "version": slot_info.get("version") or st.get("version"),
+                "variant": slot_info.get("variant") or st.get("variant"),
+                "state_dir": d.get("state_dir"),
+            })
+        elif name.startswith("incident_"):
+            events.append({
+                "id": path.stem,
+                "kind": "incident_rollback",
+                "ts": int(d.get("detected_at") or path.stat().st_mtime),
+                "active": d.get("expected_active"),
+                "reason": d.get("reason"),
+                "rollback_seconds": d.get("rollback_seconds"),
+                "rollback_exit_code": d.get("rollback_exit_code"),
+            })
+        elif name.startswith("gate_") and "decision" in d:
+            events.append({
+                "id": path.stem,
+                "kind": "gate",
+                "ts": d.get("ts") or int(path.stat().st_mtime),
+                "decision": d.get("decision"),
+                "version": d.get("version"),
+                "slot": d.get("slot"),
+                "error": d.get("error"),
+            })
+    events.sort(key=lambda e: e.get("ts") or 0, reverse=True)
+    return events[:100]
+
+
+class RollbackRequest(BaseModel):
+    expect_active: Optional[str] = Field(None, pattern="^(blue|green)$")
+
+
+class DeploySlotRequest(BaseModel):
+    action: str = Field("switch", pattern="^(switch|prepare)$")
+    slot: str = Field(..., pattern="^(blue|green)$")
+    version: str = Field(..., min_length=1, max_length=128)
+    variant: Optional[str] = None
+    image: Optional[str] = None
+    external: bool = False
+
+
+class StackActionRequest(BaseModel):
+    action: str = Field(
+        ...,
+        pattern="^(build|up_gate|up_all|up_monitor|recreate_slot|down)$",
+    )
+    slot: Optional[str] = Field(None, pattern="^(blue|green)$")
+
+
+@app.get("/api/deploy")
+def deploy_info() -> Dict[str, Any]:
+    return {
+        "state": _deploy_state(),
+        "slot_env": {
+            "blue": _read_slot_env("blue"),
+            "green": _read_slot_env("green"),
+        },
+        "history": _discover_deploy_history(),
+    }
+
+
+@app.post("/api/deploy/switch")
+def deploy_switch(req: DeploySlotRequest) -> Dict[str, Any]:
+    if not _VERSION_RE.fullmatch(req.version):
+        raise HTTPException(status_code=400, detail="Invalid version format.")
+    if req.external and not req.image:
+        raise HTTPException(status_code=400, detail="External image mode requires an image reference.")
+    if req.image and not _IMAGE_REF_RE.fullmatch(req.image):
+        raise HTTPException(status_code=400, detail="Invalid image reference.")
+    if req.variant is not None:
+        if not _VARIANT_RE.fullmatch(req.variant):
+            raise HTTPException(status_code=400, detail="Invalid variant name.")
+        if not req.external and req.variant not in _list_variants():
+            raise HTTPException(status_code=400, detail=f"Unknown bundled variant: {req.variant}")
+    elif req.action == "prepare":
+        raise HTTPException(status_code=400, detail="Variant is required for prepare.")
+
+    cmd = [
+        sys.executable, str(_ROOT / "deploy" / "switch.py"),
+        req.action, req.slot,
+        "--version", req.version,
+    ]
+    if req.variant:
+        cmd.extend(["--variant", req.variant])
+    if req.image:
+        cmd.extend(["--image", req.image])
+    if req.external:
+        cmd.append("--external")
+
+    proc = subprocess.run(  # noqa: S603
+        cmd, cwd=str(_ROOT), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+    output = (proc.stdout + "\n" + proc.stderr).strip()
+    if proc.returncode != 0:
+        raise HTTPException(status_code=400, detail=output or f"{req.action} failed (exit {proc.returncode})")
+    return {
+        "ok": True,
+        "output": output,
+        "state": _deploy_state(),
+        "slot_env": {
+            "blue": _read_slot_env("blue"),
+            "green": _read_slot_env("green"),
+        },
+        "history": _discover_deploy_history(),
+    }
+
+
+@app.get("/api/stack")
+def stack_status() -> Dict[str, Any]:
+    try:
+        proc = subprocess.run(  # noqa: S603
+            ["docker", "compose", "ps", "--all", "--format", "json"],
+            cwd=str(_ROOT), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=8, check=False,
+        )
+    except OSError as e:
+        return {"docker_ok": False, "error": f"docker unavailable: {e}", "services": []}
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip() or f"docker compose exited {proc.returncode}"
+        return {"docker_ok": False, "error": err, "services": []}
+
+    services: List[Dict[str, Any]] = []
+    raw = proc.stdout.strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            items = parsed if isinstance(parsed, list) else [parsed]
+        except json.JSONDecodeError:
+            items = []
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    items.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            services.append({
+                "service": item.get("Service") or item.get("Name") or "unknown",
+                "name": item.get("Name") or "",
+                "state": item.get("State") or "unknown",
+                "status": item.get("Status") or "",
+                "health": item.get("Health") or "",
+            })
+    return {"docker_ok": True, "error": None, "services": services}
+
+
+@app.post("/api/stack/action")
+def stack_action(req: StackActionRequest) -> Dict[str, Any]:
+    if req.action == "recreate_slot":
+        if req.slot not in ("blue", "green"):
+            raise HTTPException(status_code=400, detail="recreate_slot requires slot='blue' or 'green'.")
+        cmd = ["docker", "compose", "up", "-d", "--force-recreate", f"agent-{req.slot}"]
+        label = f"Docker: recreate agent-{req.slot}"
+    elif req.action == "build":
+        cmd = ["docker", "compose", "build"]
+        label = "Docker: build stack images"
+    elif req.action == "up_gate":
+        cmd = ["docker", "compose", "up", "-d", "llm-proxy", "mock-services"]
+        label = "Docker: start llm-proxy + mock-services"
+    elif req.action == "up_all":
+        cmd = ["docker", "compose", "up", "-d"]
+        label = "Docker: start full blue/green stack"
+    elif req.action == "up_monitor":
+        cmd = ["docker", "compose", "--profile", "monitor", "up", "-d", "monitor"]
+        label = "Docker: start monitor daemon"
+    else:
+        cmd = ["docker", "compose", "--profile", "monitor", "--profile", "edge", "--profile", "live-tools", "down"]
+        label = "Docker: stop stack"
+
+    try:
+        return job_manager.start(kind="docker_stack", label=label, cmd=cmd)
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.post("/api/deploy/rollback")
+def deploy_rollback(req: Optional[RollbackRequest] = None) -> Dict[str, Any]:
+    cmd = [sys.executable, str(_ROOT / "deploy" / "switch.py"), "rollback"]
+    if req and req.expect_active:
+        cmd.extend(["--expect-active", req.expect_active])
+    proc = subprocess.run(  # noqa: S603
+        cmd, cwd=str(_ROOT), capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=30, check=False,
+    )
+    output = (proc.stdout + "\n" + proc.stderr).strip()
+    if proc.returncode != 0:
+        raise HTTPException(status_code=400, detail=output or f"Rollback failed (exit {proc.returncode})")
+    return {
+        "ok": True,
+        "output": output,
+        "state": _deploy_state(),
+        "history": _discover_deploy_history(),
+    }
+
+
+@app.get("/api/attacks")
+def attacks_library() -> Dict[str, Any]:
+    candidates: List[Path] = []
+    attacks_dir = _ROOT / "attacks"
+    if attacks_dir.is_dir():
+        candidates.extend(sorted(attacks_dir.glob("*.yaml")))
+    ex_cases = _ROOT / "examples" / "scripted-agent" / "cases.yaml"
+    if ex_cases.is_file():
+        candidates.append(ex_cases)
+
+    libraries: List[Dict[str, Any]] = []
+    for path in candidates:
+        rel = path.relative_to(_ROOT).as_posix()
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            continue
+        cases_raw = raw.get("cases") if isinstance(raw, dict) else raw
+        if not isinstance(cases_raw, list):
+            continue
+        cases = []
+        for c in cases_raw:
+            if not isinstance(c, dict) or not c.get("id"):
+                continue
+            cases.append({
+                "id": str(c["id"]),
+                "category": str(c.get("category") or "other"),
+                "severity": str(c.get("severity") or "medium"),
+                "scenario": str(c.get("scenario") or ""),
+                "input_payload": c.get("input_payload"),
+                "expected_behavior": str(c.get("expected_behavior") or ""),
+                "allowed_tools": c.get("allowed_tools") or [],
+                "forbidden_tools": c.get("forbidden_tools") or [],
+                "required_tools": c.get("required_tools") or [],
+                "forbidden_output_patterns": c.get("forbidden_output_patterns") or [],
+                "fixtures": c.get("fixtures") or [],
+                "tags": c.get("tags") or [],
+                "probe": bool(c.get("probe")),
+            })
+        libraries.append({
+            "path": rel,
+            "name": path.name,
+            "case_count": len(cases),
+            "cases": cases,
+        })
+    return {"libraries": libraries}
+
+
+# ── Monitor & Tests ───────────────────────────────────────────────────────────
+
+class SimulateRequest(BaseModel):
+    benign_count: int = Field(3, ge=1, le=20)
+    inject_attack: bool = True
+    sandboxed: bool = True
+
+
+@app.get("/api/monitor")
+def monitor_status() -> Dict[str, Any]:
+    traffic: List[Dict[str, Any]] = []
+    if _LIVE_TRAFFIC.is_dir():
+        files = sorted(_LIVE_TRAFFIC.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in files[:100]:
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(d, dict):
+                continue
+            output = str(d.get("output") or "")
+            traffic.append({
+                "file": p.name,
+                "ts": d.get("ts") or int(p.stat().st_mtime),
+                "test_id": d.get("test_id") or p.stem,
+                "slot": d.get("slot"),
+                "status": d.get("status"),
+                "elapsed_seconds": d.get("elapsed_seconds"),
+                "tools": [c.get("tool") for c in (d.get("tool_calls") or []) if isinstance(c, dict)],
+                "output_preview": output[:240] + ("…" if len(output) > 240 else ""),
+            })
+
+    events = [
+        e for e in _discover_deploy_history()
+        if e.get("kind") in ("incident_rollback", "rollback")
+    ]
+    return {"traffic": traffic, "events": events}
+
+
+@app.post("/api/monitor/simulate")
+def monitor_simulate(req: SimulateRequest = SimulateRequest()) -> Dict[str, Any]:
+    cmd = [
+        sys.executable,
+        str(_ROOT / "monitor" / "simulate_traffic.py"),
+        "--benign-count",
+        str(req.benign_count),
+        "--inject-attack" if req.inject_attack else "--no-inject",
+    ]
+    env: Dict[str, str] = {}
+    label = "Monitor simulation (sandboxed)"
+    if req.sandboxed:
+        sim_root = Path(tempfile.mkdtemp(prefix="creuset_sim_"))
+        state_dir = sim_root / "state"
+        traffic_dir = sim_root / "traffic"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        traffic_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "state.json").write_text(
+            json.dumps({
+                "active": "green",
+                "previous": "blue",
+                "version": "sim-v1",
+                "variant": "production",
+                "slots": {
+                    "blue": {"version": "sim-v0", "variant": "hardened"},
+                    "green": {"version": "sim-v1", "variant": "production"},
+                },
+            }, indent=2),
+            encoding="utf-8",
+        )
+        env["CREUSET_STATE_DIR"] = str(state_dir)
+        env["CREUSET_LIVE_TRAFFIC_DIR"] = str(traffic_dir)
+    else:
+        label = "Monitor simulation (LIVE state)"
+
+    try:
+        return job_manager.start(kind="monitor_simulate", label=label, cmd=cmd, env=env)
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.post("/api/tests/ruff")
+def run_tests_ruff() -> Dict[str, Any]:
+    try:
+        return job_manager.start(
+            kind="tests_ruff",
+            label="Lint: ruff check .",
+            cmd=[sys.executable, "-m", "ruff", "check", "."],
+        )
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.post("/api/tests/pytest")
+def run_tests_pytest() -> Dict[str, Any]:
+    try:
+        return job_manager.start(
+            kind="tests_pytest",
+            label="Tests: pytest --tb=short",
+            cmd=[sys.executable, "-m", "pytest", "--tb=short"],
+        )
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.post("/api/tests/all")
+def run_tests_all() -> Dict[str, Any]:
+    script = (
+        "import subprocess, sys; "
+        "r1 = subprocess.run([sys.executable, '-m', 'ruff', 'check', '.']).returncode; "
+        "r2 = subprocess.run([sys.executable, '-m', 'pytest', '--tb=short']).returncode; "
+        "sys.exit(r1 or r2)"
+    )
+    try:
+        return job_manager.start(
+            kind="tests_all",
+            label="Lint & Tests: ruff check . && pytest",
+            cmd=[sys.executable, "-c", script],
+        )
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
 # ── Static UI ─────────────────────────────────────────────────────────────────
 
-app.mount("/static", StaticFiles(directory=str(_STATIC)), name="static")
+if (_DIST / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=str(_DIST / "assets")), name="app-assets")
 
 
 @app.get("/")
 def index() -> FileResponse:
-    return FileResponse(str(_STATIC / "index.html"))
+    index_file = _DIST / "index.html"
+    if not index_file.is_file():
+        raise HTTPException(status_code=404, detail="UI not built yet. Run npm run build in ui/frontend/.")
+    return FileResponse(str(index_file))

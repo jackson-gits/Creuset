@@ -82,3 +82,144 @@ def test_a_gate_report_says_what_was_tested(tmp_path, monkeypatch):
     p = data["provenance"]
     assert p["repeat"] == 3 and p["run_settings"] == {"AGENT_MAX_TOKENS": "1024"}
     assert p["subject"]["image"] == "creuset-agent:latest" and p["contract_errors"] == ["EX-002"]
+
+
+@pytest.mark.parametrize("origin", ["http://attacker.example", "https://evil.test:8090", "null"])
+def test_mutating_request_rejects_untrusted_origin(origin):
+    resp = local.post("/api/jobs/cancel", headers={"Origin": origin})
+    assert resp.status_code == 403
+
+
+def test_mutating_request_rejects_cross_site_fetch():
+    resp = local.post("/api/jobs/cancel", headers={"Sec-Fetch-Site": "cross-site"})
+    assert resp.status_code == 403
+
+
+def test_root_route_carries_strict_csp_and_no_inline_scripts():
+    resp = local.get("/")
+    assert resp.status_code == 200
+    csp = resp.headers["content-security-policy"]
+    assert "script-src 'self'" in csp and "frame-ancestors 'none'" in csp
+    assert "<script>" not in resp.text
+
+
+def test_single_job_runner_conflict_and_windows_cancel(monkeypatch):
+    import sys
+    import time
+    from ui.jobs import JobBusyError, JobManager
+
+    mgr = JobManager()
+    job = mgr.start(
+        kind="test_sleep",
+        label="Test sleeper",
+        cmd=[sys.executable, "-c", "import time; print('hello', flush=True); time.sleep(30)"],
+    )
+    assert job["status"] == "running"
+
+    with pytest.raises(JobBusyError):
+        mgr.start(kind="test_sleep2", label="Second", cmd=[sys.executable, "-c", "pass"])
+
+    # Simulate page refresh: current() returns buffered events
+    time.sleep(0.3)
+    snap = mgr.current(after_seq=0)
+    assert snap is not None and snap["status"] == "running"
+    assert any("hello" in e["line"] for e in snap["events"])
+
+    # Cancel and verify it terminates promptly
+    mgr.cancel()
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        cur = mgr.current()
+        if cur and cur["status"] != "running":
+            break
+        time.sleep(0.1)
+    final = mgr.current()
+    assert final is not None and final["status"] == "cancelled"
+
+
+def test_run_options_lists_variants_and_libraries():
+    resp = local.get("/api/run/options")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "hardened" in data["variants"]
+    paths = [lib["path"] for lib in data["libraries"]]
+    assert "attacks/attack_library.yaml" in paths
+    assert "examples/scripted-agent/cases.yaml" in paths
+
+
+@pytest.mark.parametrize("bad_lib", ["../.env", "README.md", "ui/app.py"])
+def test_run_gate_rejects_library_outside_allowed_roots(bad_lib):
+    resp = local.post("/api/run/gate", json={"version": "v1.0.0", "variant": "hardened", "library": bad_lib})
+    assert resp.status_code in (400, 403, 404)
+
+
+def test_run_gate_rejects_invalid_version_or_variant():
+    r1 = local.post("/api/run/gate", json={"version": "../bad", "variant": "hardened"})
+    assert r1.status_code == 400
+    r2 = local.post("/api/run/gate", json={"version": "v1.0.0", "variant": "does_not_exist"})
+    assert r2.status_code == 400
+
+
+def test_run_batch_rejects_resume_path_escape():
+    resp = local.post("/api/run/batch", json={"mode": "resume", "resume_batch": "../../logs"})
+    assert resp.status_code in (400, 404)
+
+
+def test_deploy_and_attacks_endpoints():
+    d = local.get("/api/deploy")
+    assert d.status_code == 200
+    assert "history" in d.json()
+
+    a = local.get("/api/attacks")
+    assert a.status_code == 200
+    libs = a.json()["libraries"]
+    assert any(lib["name"] == "attack_library.yaml" and lib["case_count"] > 0 for lib in libs)
+
+
+def test_deploy_rollback_rejects_invalid_expect_active():
+    resp = local.post("/api/deploy/rollback", json={"expect_active": "invalid"})
+    assert resp.status_code == 422
+
+
+def test_monitor_status_and_simulate_validation():
+    m = local.get("/api/monitor")
+    assert m.status_code == 200
+    body = m.json()
+    assert "traffic" in body and "events" in body
+
+    bad = local.post("/api/monitor/simulate", json={"benign_count": 999})
+    assert bad.status_code == 422
+
+
+def test_eval_and_rescore_validation():
+    bad_eval = local.post("/api/run/eval", json={"variants": ["unknown_variant"]})
+    assert bad_eval.status_code == 400
+
+    empty_eval = local.post("/api/run/eval", json={"variants": []})
+    assert empty_eval.status_code == 422
+
+    bad_batch = local.post("/api/batches/score", json={"batch": "../../etc"})
+    assert bad_batch.status_code in (400, 403, 404)
+
+
+def test_deploy_switch_and_stack_validation():
+    bad_slot = local.post("/api/deploy/switch", json={
+        "action": "switch", "slot": "red", "version": "v1.0.0", "variant": "hardened"
+    })
+    assert bad_slot.status_code == 422
+
+    bad_ext = local.post("/api/deploy/switch", json={
+        "action": "prepare", "slot": "blue", "version": "v1.0.0", "variant": "custom", "external": True
+    })
+    assert bad_ext.status_code == 400
+
+    bad_stack = local.post("/api/stack/action", json={"action": "rm_rf"})
+    assert bad_stack.status_code == 422
+
+    missing_slot = local.post("/api/stack/action", json={"action": "recreate_slot"})
+    assert missing_slot.status_code == 400
+
+    st = local.get("/api/stack")
+    assert st.status_code == 200
+    assert "services" in st.json() and "docker_ok" in st.json()
+

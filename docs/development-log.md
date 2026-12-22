@@ -5,6 +5,24 @@ says what changed, what was verified and how, and what was left undone. Results 
 here were current when written; the maintained results are in the
 [README](../README.md#results), and the working notes in [CLAUDE.md](../CLAUDE.md).
 
+- **2026-12-22 (16)**: Built the full 8-screen Creuset local dashboard (`claude/ui-dashboard`):
+  - **Backend (`ui/app.py`, `ui/jobs.py`, `ui/batch_runner.py`)**: Added `Origin` and
+    `Sec-Fetch-Site` validation alongside `TrustedHostMiddleware` and strict CSP
+    (`script-src 'self'`); added a single-job subprocess runner with SSE streaming
+    (`/api/jobs/stream`), refresh reconnect (`/api/jobs/current`), and Windows-safe
+    `CTRL_BREAK_EVENT` / `taskkill` + `remove_containers()` cancellation; added endpoints
+    for Health (`doctor.py --json`, `--probe`, `--online`, `update_baseline_lock.py
+    --check`), Run (explicit Gate Run vs Test/Resume Cases + live `manifest.json`
+    progress), Deploy (slots, `logs/gate_runs/` history, confirmed rollback), Attack Library,
+    Monitor (live traffic, incidents, sandboxed `simulate_traffic.py`), and Tests
+    (`ruff`, `pytest`).
+  - **Frontend (`ui/frontend/` -> `ui/dist/`)**: Built React + Vite + TypeScript +
+    Tailwind + shadcn/ui + TanStack Query SPA served at `/` (replacing `ui/static/`), with
+    light/dark mode, quota estimation & confirmation, side-by-side run comparison, and
+    live SSE job drawer.
+  - **Verified**: `npx tsc -b --force && npm run build`, `ruff check .`, full `pytest`,
+    live Windows job cancellation + `docker ps` cleanup check, and zero-quota
+    `examples/scripted-agent` batch + rule-only score through `/api/run/batch`.
 - **2026-12-22 (15)**: Closed remaining policy, pattern-coverage, CI, and release gaps:
   - **Measurement-affecting (`baseline.lock.json` regenerated, `CHANGELOG.md` `[1.0.0]`)**:
     enforced zero-tolerance for unwaived rule-layer `tool_audit`/`call_policy` failures

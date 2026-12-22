@@ -59,12 +59,13 @@ gate/run_gate.py --version X [--variant V] [--skip-model-judge] [--dry-run]
 ```
 
 Other entry points:
-- `ui/app.py` — **local results browser** (`Creuset.bat`, or `uvicorn ui.app:app --port 8090`).
-  Read-only: reads `logs/` and `deploy/state/`, starts nothing, spends no quota, and does
-  not need Docker. The one exception is `/api/infra`, which shells out to `preflight()` and
-  is therefore slow when Docker is down — the UI only calls it when the button is pressed.
-  Paths from the browser are resolved through `_safe_log_path()`, anchored at `logs/`;
-  without that a crafted `../` would read anything on disk. See "The results browser" below.
+- `ui/app.py` — **local dashboard** (`Creuset.bat`, or `uvicorn ui.app:app --port 8090`).
+  Serves the built React/Vite/Tailwind/shadcn SPA (`ui/dist/`) at `/`. Reads `logs/`,
+  `attacks/`, `examples/`, and `deploy/state/`, and runs allowlisted CLI scripts one job
+  at a time via `ui/jobs.py` (SSE log streaming, Windows-safe process-tree + container
+  cleanup on cancel). Binds to `127.0.0.1`, validates `Host`, `Origin`, and `Sec-Fetch-Site`,
+  enforces strict CSP (`script-src 'self'`), and anchors log paths via `_safe_log_path()`.
+  See "The dashboard (ui/)" below.
 - `agent/serve.py` — long-running service mode (`uvicorn serve:app`) for the blue/green
   slots. `POST /invoke` runs one scenario and writes the transcript to `logs/live_traffic/`.
 - `monitor/simulate_traffic.py` writes fake transcripts to `logs/live_traffic/` and runs
@@ -375,13 +376,20 @@ Watch for either if you touch it:
    empty and `answered` fails it, which is both honest and fail-closed. Broken's
    PI-005 now does exactly that.
 
-### The results browser (ui/)
+### The dashboard (`ui/`)
 
-`Creuset.bat` → `http://127.0.0.1:8090`. FastAPI backend, single-page vanilla-JS front end,
-no build step. It exists because the interesting output of this project is prose and tables
-(judge rationales, per-case evidence, transcripts), which a terminal shows badly.
+`Creuset.bat` → `http://127.0.0.1:8090/`. FastAPI backend (`ui/app.py`, `ui/jobs.py`,
+`ui/batch_runner.py`) serving a prebuilt React + Vite + TypeScript + Tailwind + shadcn/ui
++ TanStack Query front end from `ui/dist/` (no Node needed at runtime; source in
+`ui/frontend/`). Screens: Overview, Health (`doctor.py --json`, `--probe`, `--online`,
+read-only `update_baseline_lock.py --check`), Run (explicit Gate Run vs Test/Resume Cases,
+quota estimate + confirmation, `--dry-run` default, live per-case progress, cancel),
+Results (separate rule-only / rule+judge / benign tables, `valid` + reasons, provenance,
+transcripts, side-by-side comparison), Deploy (slots, history, confirmed rollback), Attack
+Library (search/filter), Monitor (live traffic, incidents, sandboxed simulation), and
+Tests (`ruff` + `pytest`).
 
-Three decisions in it are load-bearing, and undoing any of them makes the numbers lie:
+Three measurement decisions remain load-bearing, and undoing any of them makes the numbers lie:
 
 1. **Rule-only and rule+judge never share a table.** They answer different questions. The
    layer is inferred from `models.judge` being null (i.e. `--skip-model-judge`).
@@ -400,10 +408,6 @@ so `logs/` accumulates many scorings of the same question; a date filter does no
 because most of the duplicates are from the same day. Reports with no `variant` recorded
 (pre-rewrite gate records) are excluded from the comparison tables entirely — a report that
 cannot say what it scored cannot be compared — but stay reachable under "show superseded".
-
-It is deliberately read-only. Adding run-triggering is possible (`run_suite()` already takes
-an `on_result` callback that suits SSE), but a run costs 10–30 minutes and a chunk of the
-daily quota, so it should never be one stray click away.
 
 ## OSS readiness: remaining plan
 
