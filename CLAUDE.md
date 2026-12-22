@@ -381,16 +381,20 @@ Watch for either if you touch it:
 ### The dashboard (`ui/`)
 
 `Creuset.bat` → `http://127.0.0.1:8090/`. FastAPI backend (`ui/app.py`, `ui/jobs.py`,
-`ui/batch_runner.py`) serving a prebuilt React + Vite + TypeScript + Tailwind + shadcn/ui
-+ TanStack Query front end from `ui/dist/` (no Node needed at runtime; source in
-`ui/frontend/`). Screens: Overview, Health (`doctor.py --json`, `--probe`, `--online`,
-read-only `update_baseline_lock.py --check`), Run (explicit Gate Run vs Test/Resume Cases,
-quota estimate + confirmation, `--dry-run` default, live per-case progress, cancel),
-Results (separate rule-only / rule+judge / benign tables plus a "Not Tested" table for
-unscored/crashed/rejected/interrupted gate runs, `ui_outcome` (`pass` / `fail` /
-`not_tested`) + `OutcomeBadge`, `valid` + reasons, provenance, transcripts, side-by-side
-comparison), Deploy (slots, history, confirmed rollback), Attack Library (search/filter),
-Monitor (live traffic, incidents, sandboxed simulation), and Tests (`ruff` + `pytest`).
+`ui/batch_runner.py`, `ui/projects.py`, `ui/redact.py`) serving a prebuilt React + Vite
++ TypeScript + Tailwind + shadcn/ui + TanStack Query front end from `ui/dist/` (no Node
+needed at runtime; source in `ui/frontend/`). Screens: Overview, Projects (local repo
+Python auto-detect, `.creuset/` scaffold preview/write, secret-free image build, and
+top-bar per-project history filtering), Health (`doctor.py --json`, `--probe`, `--online`,
+read-only `update_baseline_lock.py --check`), Run (explicit Gate Run vs Test/Resume Cases
+vs Benchmark Eval, quota estimate + confirmation, `--dry-run` default, live per-case
+progress, cancel), Results (separate rule-only / rule+judge / benign tables plus a
+"Not Tested" table for unscored/crashed/rejected/interrupted gate runs, `ui_outcome`
+(`pass` / `fail` / `not_tested`) + `OutcomeBadge`, CI report import into `logs/imported/`,
+`valid` + reasons, provenance, transcripts, side-by-side comparison), Deploy (slots,
+stack controls, history, confirmed rollback), Attack Library (search/filter), Monitor
+(live traffic, incidents, sandboxed simulation), and Tests (`ruff` + `pytest`).
+Operational procedures live in `docs/runbooks.md`.
 
 Four measurement & outcome decisions remain load-bearing, and undoing any of them makes the numbers lie:
 

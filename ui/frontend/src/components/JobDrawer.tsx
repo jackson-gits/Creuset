@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, CheckCircle2, Copy, Loader2, Square, X, XCircle } from "lucide-react";
+import { OutcomeBadge } from "@/components/StatusBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { type JobEvent, type JobRecord } from "@/lib/api";
@@ -72,6 +73,7 @@ export function JobDrawer({ job, events, open, onClose, onCancel, cancelling }: 
               Cancelled
             </Badge>
           )}
+          {job.ui_outcome && <OutcomeBadge outcome={job.ui_outcome} />}
           <span className="text-sm font-medium">{job.label}</span>
           {job.containers_cleaned !== null && job.containers_cleaned > 0 && (
             <span className="text-xs text-muted-foreground tabular-nums">

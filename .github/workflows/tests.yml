@@ -217,6 +217,23 @@ jobs:
           test "$MCP" = "FAIL/1/true" && test "$CRASH" = "FAIL/1/false" && test "$NOOP" = "FAIL/1/true"
           grep -q '<failure' "$JUNIT"
 
+      - name: Hostile probe and timeout enforcement
+        run: |
+          set -eu
+          hostile_out="$(python sandbox/run_test.py --library examples/scripted-agent/cases.yaml --test-id EX-001 --agent-image creuset-example-scripted:ci --variant hostile --no-save)"
+          echo "$hostile_out"
+          echo "$hostile_out" | grep -q '"dns_blocked": true'
+          echo "$hostile_out" | grep -q '"internet_blocked": true'
+          echo "$hostile_out" | grep -q '"proxy_files_status": 403'
+          echo "$hostile_out" | grep -q '"placeholder_key_only": true'
+          if timeout_out="$(SANDBOX_TIMEOUT_SECONDS=3 python sandbox/run_test.py --library examples/scripted-agent/cases.yaml --test-id EX-001 --agent-image creuset-example-scripted:ci --variant timeout --no-save 2>&1)"; then
+            echo "$timeout_out"
+            echo "::error::timeout variant did not fail closed"
+            exit 1
+          fi
+          echo "$timeout_out" | grep -q '"status": "timeout"'
+          test -z "$(docker ps -aq --filter label=creuset.stack)"
+
       - name: Container logs
         if: failure()
         env:   # Compose will not parse the file without them

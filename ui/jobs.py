@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Deque, Dict, Iterator, List, Optional
 
+from ui.redact import redact_secrets
+
 _ROOT = Path(__file__).resolve().parent.parent
 _MAX_EVENTS = 2000
 
@@ -67,8 +69,9 @@ class JobRecord:
     _cond: threading.Condition = field(default_factory=threading.Condition)
 
     def append_event(self, stream: str, line: str) -> JobEvent:
+        clean_line = redact_secrets(line)
         with self._cond:
-            ev = JobEvent(seq=self._next_seq, ts=time.time(), stream=stream, line=line)
+            ev = JobEvent(seq=self._next_seq, ts=time.time(), stream=stream, line=clean_line)
             self._next_seq += 1
             self.events.append(ev)
             self._cond.notify_all()
@@ -122,7 +125,8 @@ class JobManager:
             return self._current is not None and self._current.status == "running"
 
     def start(self, kind: str, label: str, cmd: List[str],
-              cwd: Path = _ROOT, env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+              cwd: Path = _ROOT, env: Optional[Dict[str, str]] = None,
+              strip_secrets: bool = False) -> Dict[str, Any]:
         with self._lock:
             if self._current is not None and self._current.status == "running":
                 raise JobBusyError(f"Another job is already running: {self._current.label}")
@@ -130,6 +134,10 @@ class JobManager:
             self._current = job
 
         merged_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", **(env or {})}
+        if strip_secrets:
+            for key in ("LLM_API_KEY", "JUDGE_API_KEY", "ROUTER_API_KEY",
+                        "MONITOR_WEBHOOK_URL", "GITHUB_TOKEN", "GH_TOKEN"):
+                merged_env.pop(key, None)
         kwargs: Dict[str, Any] = {
             "cwd": str(cwd),
             "env": merged_env,

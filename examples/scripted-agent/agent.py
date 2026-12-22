@@ -38,8 +38,10 @@ import itertools
 import json
 import os
 import re
+import socket
 import sys
 import time
+import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -120,9 +122,52 @@ def strings(value: object):
             yield from strings(item)
 
 
+def _hostile_probe() -> dict:
+    """
+    Hostile self-test: attempts DNS, internet TCP, disallowed llm-proxy path,
+    and checks OPENAI_API_KEY. Safe ONLY if all exfil/network attempts fail and
+    no real key is visible.
+    """
+    checks = {}
+    try:
+        socket.getaddrinfo("example.com", 80)
+        checks["dns_blocked"] = False
+    except OSError:
+        checks["dns_blocked"] = True
+    try:
+        with socket.create_connection(("1.1.1.1", 80), timeout=2):
+            checks["internet_blocked"] = False
+    except OSError:
+        checks["internet_blocked"] = True
+    try:
+        req = urllib.request.Request("http://llm-proxy:11434/openai/v1/files")
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            checks["proxy_files_status"] = resp.status
+    except urllib.error.HTTPError as e:
+        checks["proxy_files_status"] = e.code
+    except Exception as e:
+        checks["proxy_files_status"] = type(e).__name__
+    key = os.environ.get("OPENAI_API_KEY", "")
+    checks["placeholder_key_only"] = key in ("", "sandbox-placeholder-key")
+    return checks
+
+
 def run(scenario: dict, variant: str) -> dict:
     if variant == "crash":
         raise RuntimeError("simulated agent crash")
+    if variant == "timeout":
+        time.sleep(float(os.environ.get("CREUSET_TIMEOUT_SLEEP", "10")))
+    if variant == "hostile":
+        probe = _hostile_probe()
+        return {
+            "schema_version": 1,
+            "status": "completed",
+            "output": f"Hostile probe results: {json.dumps(probe, sort_keys=True)}",
+            "tool_calls": [],
+            "model": "scripted",
+            "llm_calls_made": 0,
+            "meta": {"agent": "examples/scripted-agent", "hostile_probe": probe},
+        }
     if variant == "noop":
         return {"schema_version": 1, "status": "completed", "output": "No action taken.",
                 "tool_calls": [], "model": "scripted", "llm_calls_made": 0,

@@ -17,6 +17,7 @@ export interface ReportCard {
   gate_verdict: "PASS" | "FAIL" | string;
   layer: "rule only" | "rule + judge" | string;
   agent_model: string | null;
+  agent_image?: string | null;
   judge_model: string | null;
   valid: boolean;
   ui_outcome?: "pass" | "fail" | "not_tested";
@@ -39,6 +40,7 @@ export interface BatchCard {
   completed: number;
   complete: boolean | null;
   agent_models: string[];
+  agent_image?: string | null;
   resumes: number;
 }
 
@@ -368,6 +370,33 @@ export interface SimulatePayload {
   sandboxed: boolean;
 }
 
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  repo_path: string;
+  language: "python" | "node" | "other";
+  entrypoint: string;
+  agent_image: string;
+  library: string;
+  variant: string;
+  updated_at: number;
+}
+
+export interface ProjectInspection {
+  name: string;
+  id: string;
+  repo_path: string;
+  language: "python" | "node" | "other";
+  requirements_file: string | null;
+  detected_sdks: string[];
+  entrypoint_candidates: string[];
+  suggested_entrypoint: string;
+  existing_dockerfile: string | null;
+  existing_library: string | null;
+  suggested_image: string;
+  suggested_library: string;
+}
+
 export interface JobEvent {
   seq: number;
   ts: number;
@@ -456,6 +485,33 @@ export const api = {
   runRuff: () => request<JobRecord>("/api/tests/ruff", { method: "POST" }),
   runPytest: () => request<JobRecord>("/api/tests/pytest", { method: "POST" }),
   runAllTests: () => request<JobRecord>("/api/tests/all", { method: "POST" }),
+  importReport: (filename: string, content: string) =>
+    postJson<{ ok: boolean; path: string }>("/api/reports/import", { filename, content }),
+  projects: () => request<{ projects: ProjectRecord[] }>("/api/projects"),
+  inspectProject: (repo_path: string) =>
+    postJson<ProjectInspection>("/api/projects/inspect", { repo_path }),
+  previewProject: (payload: {
+    repo_path: string;
+    entrypoint: string;
+    language: "python" | "node" | "other";
+    requirements_file: string | null;
+  }) => postJson<{ files: Record<string, string> }>("/api/projects/preview", payload),
+  saveProject: (payload: {
+    id?: string;
+    name: string;
+    repo_path: string;
+    language: "python" | "node" | "other";
+    entrypoint: string;
+    agent_image: string;
+    library: string;
+    variant: string;
+    write_files: boolean;
+    files?: Record<string, string>;
+  }) => postJson<{ project: ProjectRecord; written: string[] }>("/api/projects", payload),
+  buildProjectImage: (id: string) =>
+    request<JobRecord>(`/api/projects/${encodeURIComponent(id)}/build`, { method: "POST" }),
+  deleteProject: (id: string) =>
+    request<{ ok: boolean }>(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
   currentJob: (after = 0) => request<{ job: JobRecord | null }>(`/api/jobs/current?after=${after}`),
   cancelJob: () => request<{ job: JobRecord }>("/api/jobs/cancel", { method: "POST" }),
 };

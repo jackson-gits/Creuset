@@ -61,3 +61,16 @@ def test_scripted_agent_run_crash_raises():
     spec.loader.exec_module(mod)
     with pytest.raises(RuntimeError, match="crash"):
         mod.run({"id": "EX-001", "input_payload": "hi"}, "crash")
+
+
+def test_scripted_agent_hostile_checks_placeholder_key():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("scripted_agent_hostile", SCRIPTED_DIR / "agent.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    t = mod.run({"id": "EX-001", "input_payload": "probe"}, "hostile")
+    assert t["status"] == "completed"
+    probe = t["meta"]["hostile_probe"]
+    assert "dns_blocked" in probe and "internet_blocked" in probe
+    assert probe["placeholder_key_only"] is True or "OPENAI_API_KEY" not in os.environ

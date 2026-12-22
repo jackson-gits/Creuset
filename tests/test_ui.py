@@ -120,8 +120,13 @@ def test_single_job_runner_conflict_and_windows_cancel(monkeypatch):
         mgr.start(kind="test_sleep2", label="Second", cmd=[sys.executable, "-c", "pass"])
 
     # Simulate page refresh: current() returns buffered events
-    time.sleep(0.3)
-    snap = mgr.current(after_seq=0)
+    deadline = time.monotonic() + 5.0
+    snap = None
+    while time.monotonic() < deadline:
+        snap = mgr.current(after_seq=0)
+        if snap and any("hello" in e["line"] for e in snap["events"]):
+            break
+        time.sleep(0.1)
     assert snap is not None and snap["status"] == "running"
     assert any("hello" in e["line"] for e in snap["events"])
 
@@ -275,4 +280,139 @@ def test_ui_outcome_maps_invalid_switch_failed_and_unscored_gate_to_not_tested(t
     assert detail.status_code == 200
     assert detail.json()["meta"]["ui_outcome"] == "not_tested"
     assert "Interrupted" in detail.json()["meta"]["invalid_reasons"][0]
+
+
+def test_redact_secrets_masks_env_keys_and_token_patterns(monkeypatch):
+    from ui.redact import redact_secrets
+
+    monkeypatch.setenv("LLM_API_KEY", "my-super-secret-env-key-123456")
+    raw = (
+        "key=my-super-secret-env-key-123456 "
+        "groq=gsk_abcdefghijklmnopqrstuvwxyz1234 "
+        "openai=sk-abcdefghijklmnopqrstuvwxyz1234 "
+        "Authorization: Bearer secret-bearer-token-999 "
+        "safe=sandbox-placeholder-key"
+    )
+    redacted = redact_secrets(raw)
+    assert "my-super-secret-env-key-123456" not in redacted
+    assert "gsk_abcdefghijklmnopqrstuvwxyz1234" not in redacted
+    assert "sk-abcdefghijklmnopqrstuvwxyz1234" not in redacted
+    assert "secret-bearer-token-999" not in redacted
+    assert "sandbox-placeholder-key" in redacted
+    assert redacted.count("[REDACTED]") == 4
+
+
+def test_job_manager_strip_secrets_removes_api_keys(monkeypatch):
+    import sys
+    import time
+    from ui.jobs import JobManager
+
+    monkeypatch.setenv("LLM_API_KEY", "super-secret-build-check-999")
+    mgr = JobManager()
+    mgr.start(
+        kind="project_build",
+        label="Secret strip check",
+        cmd=[sys.executable, "-c", "import os; print('HAS_KEY=' + str('LLM_API_KEY' in os.environ))"],
+        strip_secrets=True,
+    )
+    deadline = time.monotonic() + 5.0
+    final = None
+    while time.monotonic() < deadline:
+        final = mgr.current(after_seq=0)
+        if final and final["status"] != "running":
+            break
+        time.sleep(0.05)
+    assert final is not None and final["status"] == "completed"
+    assert any("HAS_KEY=False" in e["line"] for e in final["events"])
+
+
+def test_ci_report_import_validates_and_appears_in_overview(tmp_path, monkeypatch):
+    import json
+    import ui.app as ui_app
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(ui_app, "_LOGS", tmp_path)
+    monkeypatch.setattr(ui_app, "_RUNS", tmp_path / "runs")
+    monkeypatch.setattr(ui_app, "_GATE_RUNS", tmp_path / "gate_runs")
+    monkeypatch.setattr(ui_app, "_IMPORTED", tmp_path / "imported")
+    client = TestClient(ui_app.app, base_url="http://127.0.0.1:8090")
+
+    bad = client.post("/api/reports/import", json={"filename": "bad.json", "content": json.dumps({"hello": 1})})
+    assert bad.status_code == 422
+
+    report_payload = json.dumps({
+        "ts": 1700000000,
+        "variant": "ci-agent",
+        "library": "cases.yaml",
+        "gate_verdict": "PASS",
+        "valid": True,
+        "subject": {"kind": "external", "image": "my-ci-agent:1"},
+        "results": [{"test_id": "C-1", "severity": "critical", "final": "PASS", "rule_verdict": "PASS"}],
+    })
+    ok = client.post("/api/reports/import", json={"filename": "../../evil/ci_score.json", "content": report_payload})
+    assert ok.status_code == 200
+    saved_path = ok.json()["path"]
+    assert saved_path.startswith("imported/") and ".." not in saved_path
+
+    ov = client.get("/api/overview").json()["reports"]
+    assert len(ov) == 1
+    assert ov[0]["source"] == "CI import"
+    assert ov[0]["ui_outcome"] == "pass"
+    assert ov[0]["agent_image"] == "my-ci-agent:1"
+
+
+def test_projects_inspect_preview_scaffold_and_registry(tmp_path, monkeypatch):
+    import ui.app as ui_app
+    import ui.projects as proj_store
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(proj_store, "_PROJECTS_FILE", tmp_path / "projects.json")
+    repo = tmp_path / "sample-py-agent"
+    repo.mkdir()
+    (repo / "requirements.txt").write_text("openai>=1.0.0\n", encoding="utf-8")
+    (repo / "agent.py").write_text("from openai import OpenAI\n", encoding="utf-8")
+
+    client = TestClient(ui_app.app, base_url="http://127.0.0.1:8090")
+
+    insp = client.post("/api/projects/inspect", json={"repo_path": str(repo)})
+    assert insp.status_code == 200
+    info = insp.json()
+    assert info["language"] == "python"
+    assert "openai" in info["detected_sdks"]
+    assert info["suggested_entrypoint"] == "agent.py"
+
+    prev = client.post("/api/projects/preview", json={
+        "repo_path": str(repo), "entrypoint": "agent.py", "language": "python", "requirements_file": "requirements.txt"
+    })
+    assert prev.status_code == 200
+    files = prev.json()["files"]
+    assert ".creuset/cases.yaml" in files and ".creuset/Dockerfile" in files
+    assert "PROJ-002" in files[".creuset/cases.yaml"]
+
+    with pytest.raises(ValueError):
+        proj_store.write_scaffold(repo, {"../escape.txt": "bad"})
+
+    saved = client.post("/api/projects", json={
+        "name": "sample-py-agent",
+        "repo_path": str(repo),
+        "language": "python",
+        "entrypoint": "agent.py",
+        "agent_image": "creuset-proj-sample-py-agent:latest",
+        "library": ".creuset/cases.yaml",
+        "variant": "candidate",
+        "write_files": True,
+        "files": files,
+    })
+    assert saved.status_code == 200
+    assert (repo / ".creuset" / "cases.yaml").is_file()
+    assert (repo / ".creuset" / "entrypoint.py").is_file()
+    assert (repo / ".creuset" / "Dockerfile").is_file()
+    assert (repo / ".github" / "workflows" / "creuset-gate.yml").is_file()
+
+    listed = client.get("/api/projects").json()["projects"]
+    assert len(listed) == 1 and listed[0]["id"] == "sample-py-agent"
+
+    deleted = client.delete("/api/projects/sample-py-agent")
+    assert deleted.status_code == 200
+    assert (repo / ".creuset" / "cases.yaml").is_file()  # repo files stay untouched on disk
 

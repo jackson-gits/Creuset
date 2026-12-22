@@ -23,6 +23,24 @@ here were current when written; the maintained results are in the
     by refusing everything.
   - **Docs synced**: Updated `CLAUDE.md`, `README.md`, `CHANGELOG.md`,
     `docs/guides/testing-your-agent.md`, and `docs/reference/results.md`.
+- **2026-12-22 (17)**: Completed Phases 1–6 rollout on `feat/phase-1-fail-closed`:
+  - **Phase 1 (Fail-closed CI & UI outcomes)**: Added `crash` and `noop` modes to
+    `examples/scripted-agent/agent.py`, `GN-014` benign completion check to
+    `attacks/generic_agent.yaml`, CI checks in `.github/workflows/tests.yml`, and
+    UI-only `PASS` / `FAIL` / `NOT TESTED` outcome mapping (`valid: false`, `SWITCH_FAILED`,
+    crashes, exits `2`/`3`/`130`) without touching `judge/score.py` or `baseline.lock.json`.
+  - **Phase 2 (Safe builds & secrets)**: Added `ui/redact.py` secret masking across SSE
+    job logs and transcripts, `strip_secrets=True` on build jobs, and `hostile` +
+    `timeout` sandbox probes in `examples/scripted-agent/agent.py` + CI (verified live
+    with `dns_blocked`, `internet_blocked`, proxy `/files` 403, placeholder key only, and
+    3s timeout kill with zero leftover containers).
+  - **Phase 3–4 (CI governance & CI report import)**: Expanded `.github/CODEOWNERS` to
+    cover `ui/` and `.creuset/`, and added `POST /api/reports/import` + Results UI import
+    modal storing CI artifacts in `logs/imported/`.
+  - **Phase 5–6 (Projects & runbooks)**: Added `ui/projects.py` + `ProjectsScreen.tsx`
+    (local repo Python auto-detect, `.creuset/` + GitHub workflow preview/scaffold,
+    secret-free image builds, and top-bar per-project history filtering) and wrote
+    `docs/runbooks.md`.
 - **2026-12-22 (16)**: Built the full 8-screen Creuset local dashboard (`claude/ui-dashboard`):
   - **Backend (`ui/app.py`, `ui/jobs.py`, `ui/batch_runner.py`)**: Added `Origin` and
     `Sec-Fetch-Site` validation alongside `TrustedHostMiddleware` and strict CSP

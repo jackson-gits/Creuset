@@ -12,6 +12,8 @@
 /sandbox/               @jackson-gits
 /judge/                 @jackson-gits
 /gate/                  @jackson-gits
+/ui/                    @jackson-gits
+/.creuset/              @jackson-gits
 /.github/workflows/     @jackson-gits
 
 # Measurement-affecting surfaces. A change here can silently invalidate every

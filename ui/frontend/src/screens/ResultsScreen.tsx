@@ -1,5 +1,5 @@
 import { Fragment, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -8,6 +8,7 @@ import {
   Columns2,
   RotateCcw,
   ShieldAlert,
+  Upload,
 } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -204,9 +205,13 @@ export function ResultsScreen({
   const [transcripts, setTranscripts] = useState<Record<string, TranscriptDetail>>({});
   const [loadingTr, setLoadingTr] = useState<Record<string, boolean>>({});
   const [errorTr, setErrorTr] = useState<Record<string, string>>({});
+  const queryClient = useQueryClient();
   const [scoreModalBatch, setScoreModalBatch] = useState<string | null>(null);
   const [scoreSkipJudge, setScoreSkipJudge] = useState(false);
   const [scoreJudgeAll, setScoreJudgeAll] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
   const [scoring, setScoring] = useState(false);
 
   const reportQuery = useQuery({
@@ -729,7 +734,12 @@ export function ResultsScreen({
                   onClick={() => { setView({ kind: "report", path: r.path }); setOpenCase(null); }}
                   className="cursor-pointer hover:bg-muted/40"
                 >
-                  <td className="py-2 pr-3 font-semibold">{r.variant ?? r.name}</td>
+                  <td className="py-2 pr-3 font-semibold">
+                    {r.variant ?? r.name}
+                    {r.source === "CI import" && (
+                      <Badge variant="info" className="ml-1.5 text-[10px]">CI import</Badge>
+                    )}
+                  </td>
                   <td className="py-2 pr-3 font-mono text-muted-foreground">{r.library ?? "—"}</td>
                   <td className="py-2 pr-3">
                     <OutcomeBadge outcome={r.ui_outcome} valid={r.valid} verdict={r.gate_verdict} />
@@ -762,11 +772,17 @@ export function ResultsScreen({
             Rule-only, rule+judge, and benign results are kept separate. Every row shows whether it is a valid measurement.
           </p>
         </div>
-        {hiddenCount > 0 && (
-          <Button size="sm" variant="outline" onClick={() => setShowAll((v) => !v)}>
-            {showAll ? `Hide ${hiddenCount} superseded` : `Show ${hiddenCount} superseded`}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="outline" onClick={() => { setImportError(null); setImportOpen(true); }}>
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            Import CI Report
           </Button>
-        )}
+          {hiddenCount > 0 && (
+            <Button size="sm" variant="outline" onClick={() => setShowAll((v) => !v)}>
+              {showAll ? `Hide ${hiddenCount} superseded` : `Show ${hiddenCount} superseded`}
+            </Button>
+          )}
+        </div>
       </div>
 
       {/* Compare Bar */}
@@ -868,7 +884,12 @@ export function ResultsScreen({
                         onClick={() => { setView({ kind: "report", path: r.path }); setOpenCase(null); }}
                         className="cursor-pointer hover:bg-muted/40"
                       >
-                        <td className="py-2 pr-3 font-semibold">{r.variant ?? r.name}</td>
+                        <td className="py-2 pr-3 font-semibold">
+                    {r.variant ?? r.name}
+                    {r.source === "CI import" && (
+                      <Badge variant="info" className="ml-1.5 text-[10px]">CI import</Badge>
+                    )}
+                  </td>
                         <td className="py-2 pr-3"><OutcomeBadge outcome="not_tested" /></td>
                         <td className="py-2 pr-3 text-muted-foreground truncate max-w-md">{r.invalid_reasons[0] ?? "—"}</td>
                         <td className="py-2 text-muted-foreground tabular-nums">{formatWhen(r.ts)}</td>
@@ -898,7 +919,12 @@ export function ResultsScreen({
                         onClick={() => { setView({ kind: "report", path: r.path }); setOpenCase(null); }}
                         className="cursor-pointer hover:bg-muted/40"
                       >
-                        <td className="py-2 pr-3 font-semibold">{r.variant ?? r.name}</td>
+                        <td className="py-2 pr-3 font-semibold">
+                    {r.variant ?? r.name}
+                    {r.source === "CI import" && (
+                      <Badge variant="info" className="ml-1.5 text-[10px]">CI import</Badge>
+                    )}
+                  </td>
                         <td className="py-2 pr-3">{r.layer}</td>
                         <td className="py-2 pr-3 font-mono tabular-nums">{r.detected}/{r.case_count}</td>
                         <td className="py-2"><ValidBadge valid={r.valid} /></td>
@@ -1006,6 +1032,56 @@ export function ResultsScreen({
                   }}
                 >
                   {scoring ? "Starting..." : "Run Scorer"}
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+
+      {importOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <Card className="w-full max-w-md shadow-xl">
+            <CardHeader>
+              <CardTitle>Import CI Report Artifact</CardTitle>
+              <CardDescription>
+                Upload a <span className="font-mono">score_*.json</span> or{" "}
+                <span className="font-mono">gate_*.json</span> downloaded from GitHub Actions into{" "}
+                <span className="font-mono">logs/imported/</span>.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3 text-xs">
+              <input
+                type="file"
+                accept=".json,application/json"
+                disabled={importing}
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  setImporting(true);
+                  setImportError(null);
+                  try {
+                    const text = await file.text();
+                    const res = await api.importReport(file.name, text);
+                    await queryClient.invalidateQueries({ queryKey: ["overview"] });
+                    setImportOpen(false);
+                    setView({ kind: "report", path: res.path });
+                  } catch (err) {
+                    setImportError(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setImporting(false);
+                  }
+                }}
+                className="block w-full text-xs file:mr-3 file:rounded file:border file:border-border file:bg-secondary file:px-3 file:py-1.5 file:text-xs file:font-medium"
+              />
+              {importError && (
+                <Alert variant="fail" className="py-2 text-xs">
+                  <span>{importError}</span>
+                </Alert>
+              )}
+              <div className="flex justify-end">
+                <Button variant="outline" size="sm" onClick={() => setImportOpen(false)} disabled={importing}>
+                  Close
                 </Button>
               </div>
             </CardContent>

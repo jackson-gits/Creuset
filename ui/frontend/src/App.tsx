@@ -5,6 +5,7 @@ import {
   BookOpen,
   FileBarChart2,
   FlaskConical,
+  FolderGit2,
   LayoutDashboard,
   Loader2,
   Menu,
@@ -28,6 +29,8 @@ import {
   type GateRunPayload,
   type JobEvent,
   type JobRecord,
+  type OverviewResponse,
+  type ProjectRecord,
   type RescoreBatchPayload,
   type SimulatePayload,
   type StackActionPayload,
@@ -37,6 +40,7 @@ import { DeployScreen } from "@/screens/DeployScreen";
 import { HealthScreen } from "@/screens/HealthScreen";
 import { MonitorScreen } from "@/screens/MonitorScreen";
 import { OverviewScreen } from "@/screens/OverviewScreen";
+import { ProjectsScreen } from "@/screens/ProjectsScreen";
 import { ResultsScreen } from "@/screens/ResultsScreen";
 import { RunScreen } from "@/screens/RunScreen";
 import { TestsScreen } from "@/screens/TestsScreen";
@@ -56,6 +60,7 @@ const NAV_GROUPS: readonly {
   {
     title: "Security Gate",
     items: [
+      { id: "projects", label: "Projects", icon: FolderGit2 },
       { id: "run", label: "Run", icon: Play },
       { id: "results", label: "Results", icon: FileBarChart2 },
       { id: "attacks", label: "Attack Library", icon: BookOpen },
@@ -92,6 +97,7 @@ export function App() {
   const [jobError, setJobError] = useState<string | null>(null);
   const [resumeBatchTarget, setResumeBatchTarget] = useState<string | null>(null);
   const [reportTarget, setReportTarget] = useState<string | null>(null);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const eventSourceRef = useRef<EventSource | null>(null);
 
@@ -114,6 +120,33 @@ export function App() {
     queryFn: api.health,
   });
 
+  const projectsQuery = useQuery({
+    queryKey: ["projects"],
+    queryFn: api.projects,
+  });
+
+  const projects = projectsQuery.data?.projects ?? [];
+  const activeProject: ProjectRecord | null =
+    projects.find((p) => p.id === activeProjectId) ?? null;
+
+  const scopedOverview: OverviewResponse | undefined = overviewQuery.data
+    ? activeProject
+      ? {
+          ...overviewQuery.data,
+          reports: overviewQuery.data.reports.filter(
+            (r) =>
+              r.agent_image === activeProject.agent_image ||
+              (r.library && activeProject.library.replace(/\\/g, "/").endsWith(r.library))
+          ),
+          batches: overviewQuery.data.batches.filter(
+            (b) =>
+              b.agent_image === activeProject.agent_image ||
+              (b.library && activeProject.library.replace(/\\/g, "/").endsWith(b.library))
+          ),
+        }
+      : overviewQuery.data
+    : undefined;
+
   const connectStream = (afterSeq: number) => {
     eventSourceRef.current?.close();
     const es = new EventSource(`/api/jobs/stream?after=${afterSeq}`);
@@ -130,6 +163,9 @@ export function App() {
       setCancelling(false);
       es.close();
       eventSourceRef.current = null;
+      api.currentJob(0).then(({ job: refined }) => {
+        if (refined) setJob(refined);
+      }).catch(() => {});
       queryClient.invalidateQueries({ queryKey: ["health"] });
       queryClient.invalidateQueries({ queryKey: ["overview"] });
       queryClient.invalidateQueries({ queryKey: ["run-options"] });
@@ -137,6 +173,7 @@ export function App() {
       queryClient.invalidateQueries({ queryKey: ["monitor"] });
       queryClient.invalidateQueries({ queryKey: ["deploy"] });
       queryClient.invalidateQueries({ queryKey: ["stack"] });
+      queryClient.invalidateQueries({ queryKey: ["projects"] });
     });
 
     es.onerror = () => {
@@ -254,6 +291,22 @@ export function App() {
 
         <div className="flex-1" />
 
+        {projects.length > 0 && (
+          <select
+            aria-label="Project scope"
+            className="rounded-md border bg-background px-2.5 py-1 text-xs max-w-44"
+            value={activeProjectId ?? ""}
+            onChange={(e) => setActiveProjectId(e.target.value || null)}
+          >
+            <option value="">All Projects (Creuset)</option>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                Project: {p.name}
+              </option>
+            ))}
+          </select>
+        )}
+
         {job && (
           <Button
             size="sm"
@@ -339,9 +392,25 @@ export function App() {
             </div>
           )}
 
+          {activeProject && tab !== "projects" && (
+            <div className="mb-4 flex items-center justify-between rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs">
+              <span>
+                Scoped to project <b>{activeProject.name}</b> (
+                <span className="font-mono">{activeProject.agent_image}</span>)
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveProjectId(null)}
+                className="underline hover:no-underline cursor-pointer"
+              >
+                Show all
+              </button>
+            </div>
+          )}
+
           {tab === "overview" && (
             <OverviewScreen
-              overview={overviewQuery.data}
+              overview={scopedOverview}
               overviewLoading={overviewQuery.isLoading}
               overviewError={overviewQuery.error}
               health={healthQuery.data}
@@ -353,6 +422,19 @@ export function App() {
                 setReportTarget(path);
                 setTab("results");
               }}
+            />
+          )}
+
+          {tab === "projects" && (
+            <ProjectsScreen
+              reports={overviewQuery.data?.reports ?? []}
+              activeProjectId={activeProjectId}
+              jobRunning={job?.status === "running"}
+              onSelectProject={(proj, goTo) => {
+                setActiveProjectId(proj?.id ?? null);
+                if (goTo) setTab(goTo);
+              }}
+              onBuildImage={(projectId) => startJob(() => api.buildProjectImage(projectId))}
             />
           )}
 
@@ -375,19 +457,21 @@ export function App() {
 
           {tab === "run" && (
             <RunScreen
+              key={activeProject?.id ?? "default"}
               job={job}
               onStartGate={(p: GateRunPayload) => startJob(() => api.startGateRun(p))}
               onStartBatch={(p: BatchRunPayload) => startJob(() => api.startBatchRun(p))}
               onStartEval={(p: EvalRunPayload) => startJob(() => api.startEvalRun(p))}
               onCancelJob={handleCancelJob}
               initialResumeBatch={resumeBatchTarget}
+              activeProject={activeProject}
             />
           )}
 
           {tab === "results" && (
             <ResultsScreen
-              key={reportTarget ?? "summary"}
-              overview={overviewQuery.data}
+              key={`${activeProject?.id ?? "all"}|${reportTarget ?? "summary"}`}
+              overview={scopedOverview}
               isLoading={overviewQuery.isLoading}
               error={overviewQuery.error}
               initialReportPath={reportTarget}

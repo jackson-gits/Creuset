@@ -32,7 +32,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path, PureWindowsPath
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import yaml
@@ -42,11 +42,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from ui import projects as proj_store
 from ui.jobs import JobBusyError, job_manager
+from ui.redact import redact_secrets
 
 _ROOT = Path(__file__).resolve().parent.parent
 _LOGS = _ROOT / "logs"
 _RUNS = _LOGS / "runs"
+_IMPORTED = _LOGS / "imported"
 _GATE_RUNS = _LOGS / "gate_runs"
 _LIVE_TRAFFIC = _LOGS / "live_traffic"
 _DIST = Path(__file__).resolve().parent / "dist"
@@ -241,6 +244,7 @@ def _report_card(path: Path, report: Dict[str, Any], source: str,
         # which is the single most important thing to see at a glance here.
         "layer": "rule only" if not judge_model else "rule + judge",
         "agent_model": models.get("agent"),
+        "agent_image": (report.get("subject") or {}).get("image"),
         "judge_model": judge_model,
         "valid": valid,
         "ui_outcome": _ui_outcome(valid, verdict, decision, True),
@@ -267,6 +271,7 @@ def _unscored_gate_card(path: Path, data: Dict[str, Any]) -> Dict[str, Any]:
         "gate_verdict": data.get("verdict") or "FAIL",
         "layer": "not run",
         "agent_model": None,
+        "agent_image": data.get("agent_image"),
         "judge_model": None,
         "valid": False,
         "ui_outcome": "not_tested",
@@ -292,18 +297,22 @@ def _discover_reports() -> List[Dict[str, Any]]:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             continue
+        src_override = "CI import" if "/imported/" in posix else None
         if _is_score_report(data):
-            cards.append(_report_card(path, data, "score report"))
+            cards.append(_report_card(path, data, src_override or "score report"))
         elif isinstance(data, dict) and _is_score_report(data.get("score_report")):
             # gate/run_gate.py audit record: the report is nested, and the record
             # adds what the gate then DID about it.
             cards.append(_report_card(
-                path, data["score_report"], "gate run",
+                path, data["score_report"], src_override or "gate run",
                 {"decision": data.get("decision"), "version": data.get("version"),
-                 "datetime": data.get("datetime")},
+                 "datetime": data.get("datetime"), "agent_image": data.get("agent_image")},
             ))
         elif _is_unscored_gate_record(data):
-            cards.append(_unscored_gate_card(path, data))
+            card = _unscored_gate_card(path, data)
+            if src_override:
+                card["source"] = src_override
+            cards.append(card)
     cards.sort(key=lambda c: c["ts"], reverse=True)
     return cards
 
@@ -329,6 +338,7 @@ def _discover_batches() -> List[Dict[str, Any]]:
             "completed": sum(1 for c in cases if c.get("status") == "completed"),
             "complete": m.get("complete"),
             "agent_models": models or ([m["agent_model"]] if m.get("agent_model") else []),
+            "agent_image": (m.get("subject") or {}).get("image"),
             "resumes": len(m.get("resumes") or []),
         })
     out.sort(key=lambda b: b["ts"], reverse=True)
@@ -452,10 +462,11 @@ def transcript(batch: str = Query(...), case: str = Query(...)) -> Dict[str, Any
         "finalizer_used": t.get("finalizer_used"),
         "finalizer_truncated": t.get("finalizer_truncated"),
         "finalizer_error": t.get("finalizer_error"),
-        "error": clip(t.get("error") or "", 2000) or None,
-        "output": t.get("output") or "",
-        "tool_calls": [{"tool": c.get("tool"), "input": clip(c.get("input"), 1200),
-                        "output": clip(c.get("output"), 2500)}
+        "error": redact_secrets(clip(t.get("error") or "", 2000)) or None,
+        "output": redact_secrets(str(t.get("output") or "")),
+        "tool_calls": [{"tool": c.get("tool"),
+                        "input": redact_secrets(clip(c.get("input"), 1200)),
+                        "output": redact_secrets(clip(c.get("output"), 2500))}
                        for c in (t.get("tool_calls") or [])],
         "service_audit": t.get("service_audit"),
         "path": _rel(path),
@@ -644,13 +655,19 @@ _LIBRARY_ROOTS = (_ROOT / "attacks", _ROOT / "examples")
 
 
 def _safe_library_path(rel: str) -> Path:
-    """Resolve a library YAML path inside attacks/ or examples/ only."""
+    """Resolve a library YAML path inside attacks/, examples/, or a registered project."""
+    raw = Path(rel)
     try:
-        target = (_ROOT / rel).resolve()
+        target = raw.resolve() if raw.is_absolute() else (_ROOT / rel).resolve()
     except (OSError, ValueError):
         raise HTTPException(status_code=400, detail="Bad library path.")
-    if not any(root.resolve() in target.parents for root in _LIBRARY_ROOTS):
-        raise HTTPException(status_code=403, detail="Library must be under attacks/ or examples/.")
+    allowed_roots = [r.resolve() for r in _LIBRARY_ROOTS]
+    for proj in proj_store.load_projects():
+        rp = proj.get("repo_path")
+        if rp:
+            allowed_roots.append(Path(rp).resolve())
+    if not any(root in target.parents for root in allowed_roots):
+        raise HTTPException(status_code=403, detail="Library must be under attacks/, examples/, or a registered project.")
     if target.suffix.lower() not in (".yaml", ".yml") or not target.is_file():
         raise HTTPException(status_code=404, detail=f"Library not found: {rel}")
     return target
@@ -676,17 +693,32 @@ def _list_variants() -> List[str]:
 
 
 def _list_libraries() -> List[Dict[str, Any]]:
-    candidates: List[Path] = []
+    candidates: List[Tuple[Path, str]] = []
     attacks_dir = _ROOT / "attacks"
     if attacks_dir.is_dir():
-        candidates.extend(sorted(attacks_dir.glob("*.yaml")))
+        for p in sorted(attacks_dir.glob("*.yaml")):
+            candidates.append((p, p.relative_to(_ROOT).as_posix()))
     ex_cases = _ROOT / "examples" / "scripted-agent" / "cases.yaml"
     if ex_cases.is_file():
-        candidates.append(ex_cases)
+        candidates.append((ex_cases, ex_cases.relative_to(_ROOT).as_posix()))
+    for proj in proj_store.load_projects():
+        rp, lib = proj.get("repo_path"), proj.get("library")
+        if not rp or not lib:
+            continue
+        p = Path(lib) if Path(lib).is_absolute() else (Path(rp) / lib)
+        try:
+            resolved = p.resolve()
+            if Path(rp).resolve() in resolved.parents and resolved.is_file():
+                candidates.append((resolved, str(resolved)))
+        except (OSError, ValueError):
+            continue
 
     out: List[Dict[str, Any]] = []
-    for path in candidates:
-        rel = path.relative_to(_ROOT).as_posix()
+    seen_paths: set[str] = set()
+    for path, rel in candidates:
+        if rel in seen_paths:
+            continue
+        seen_paths.add(rel)
         try:
             raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         except (OSError, yaml.YAMLError):
@@ -939,10 +971,26 @@ def run_live_progress() -> Dict[str, Any]:
 
 # ── Single-job runner & SSE ───────────────────────────────────────────────────
 
+def _refine_run_job_outcome(job: Optional[Dict[str, Any]]) -> None:
+    """Refine `ui_outcome` for finished run_gate/run_batch jobs from their emitted report."""
+    if not job or job.get("status") == "running" or job.get("kind") not in ("run_gate", "run_batch"):
+        return
+    if job.get("ui_outcome") == "not_tested":
+        return
+    started = job.get("started_at") or 0
+    # Check any report or gate record written during this job (newest first).
+    for card in _discover_reports():
+        if (card.get("ts") or 0) >= started - 2:
+            if card.get("ui_outcome") == "not_tested":
+                job["ui_outcome"] = "not_tested"
+            return
+
+
 @app.get("/api/jobs/current")
 def jobs_current(after: int = Query(0, ge=0)) -> Dict[str, Any]:
     job = job_manager.current(after_seq=after)
     _maybe_ingest_doctor_job(job)
+    _refine_run_job_outcome(job)
     return {"job": job}
 
 
@@ -1386,6 +1434,150 @@ def run_tests_all() -> Dict[str, Any]:
         )
     except JobBusyError as e:
         raise HTTPException(status_code=409, detail=str(e))
+
+
+# ── CI Report Import & Projects ───────────────────────────────────────────────
+
+class ImportReportRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=128)
+    content: str = Field(..., min_length=2, max_length=10_000_000)
+
+
+@app.post("/api/reports/import")
+def import_report(req: ImportReportRequest) -> Dict[str, Any]:
+    try:
+        parsed = json.loads(req.content)
+    except json.JSONDecodeError as e:
+        raise HTTPException(status_code=422, detail=f"Invalid JSON: {e.msg}")
+
+    if not (_is_score_report(parsed)
+            or (isinstance(parsed, dict) and _is_score_report(parsed.get("score_report")))
+            or _is_unscored_gate_record(parsed)):
+        raise HTTPException(status_code=422, detail="File is not a Creuset score report or gate audit record.")
+
+    base_name = PureWindowsPath(req.filename).name
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", base_name).strip("._") or "ci_report.json"
+    if not safe_name.lower().endswith(".json"):
+        safe_name += ".json"
+
+    _IMPORTED.mkdir(parents=True, exist_ok=True)
+    dest = (_IMPORTED / f"{int(time.time())}_{safe_name}").resolve()
+    if _IMPORTED.resolve() not in dest.parents:
+        raise HTTPException(status_code=403, detail="Invalid import path.")
+    dest.write_text(req.content, encoding="utf-8")
+    return {"ok": True, "path": _rel(dest)}
+
+
+class ProjectInspectRequest(BaseModel):
+    repo_path: str = Field(..., min_length=1, max_length=512)
+
+
+class ProjectPreviewRequest(BaseModel):
+    repo_path: str = Field(..., min_length=1, max_length=512)
+    entrypoint: str = Field("agent.py", min_length=1, max_length=256)
+    language: str = Field("python", pattern="^(python|node|other)$")
+    requirements_file: Optional[str] = None
+
+
+class ProjectCreateRequest(BaseModel):
+    id: Optional[str] = None
+    name: str = Field(..., min_length=1, max_length=80)
+    repo_path: str = Field(..., min_length=1, max_length=512)
+    language: str = Field("python", pattern="^(python|node|other)$")
+    entrypoint: str = Field("agent.py", min_length=1, max_length=256)
+    agent_image: str = Field(..., min_length=1, max_length=255)
+    library: str = Field(".creuset/cases.yaml", min_length=1, max_length=256)
+    variant: str = Field("candidate", min_length=1, max_length=64)
+    write_files: bool = False
+    files: Optional[Dict[str, str]] = None
+
+
+@app.get("/api/projects")
+def list_projects() -> Dict[str, Any]:
+    return {"projects": proj_store.load_projects()}
+
+
+@app.post("/api/projects/inspect")
+def inspect_project(req: ProjectInspectRequest) -> Dict[str, Any]:
+    try:
+        repo_dir = proj_store.validate_repo_dir(req.repo_path)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return proj_store.inspect_repo(repo_dir)
+
+
+@app.post("/api/projects/preview")
+def preview_project_scaffold(req: ProjectPreviewRequest) -> Dict[str, Any]:
+    try:
+        repo_dir = proj_store.validate_repo_dir(req.repo_path)
+        files = proj_store.generate_scaffold(
+            repo_dir.name, req.entrypoint, req.language, req.requirements_file
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"files": files}
+
+
+@app.post("/api/projects")
+def save_project(req: ProjectCreateRequest) -> Dict[str, Any]:
+    try:
+        repo_dir = proj_store.validate_repo_dir(req.repo_path)
+        written: List[str] = []
+        if req.write_files and req.files:
+            written = proj_store.write_scaffold(repo_dir, req.files)
+        record = proj_store.upsert_project({
+            "id": req.id or req.name,
+            "name": req.name,
+            "repo_path": str(repo_dir),
+            "language": req.language,
+            "entrypoint": req.entrypoint,
+            "agent_image": req.agent_image,
+            "library": req.library,
+            "variant": req.variant,
+        })
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"project": record, "written": written}
+
+
+@app.post("/api/projects/{project_id}/build")
+def build_project_image(project_id: str) -> Dict[str, Any]:
+    projects = proj_store.load_projects()
+    proj = next((p for p in projects if p.get("id") == project_id), None)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    repo_dir = Path(proj["repo_path"]).resolve()
+    if not repo_dir.is_dir():
+        raise HTTPException(status_code=400, detail="Project directory does not exist.")
+    image = proj["agent_image"]
+    if not _IMAGE_REF_RE.fullmatch(image):
+        raise HTTPException(status_code=400, detail="Invalid project image name.")
+
+    dockerfile = repo_dir / ".creuset" / "Dockerfile"
+    if not dockerfile.is_file():
+        dockerfile = repo_dir / "Dockerfile"
+    if not dockerfile.is_file():
+        raise HTTPException(status_code=400, detail="No .creuset/Dockerfile or Dockerfile found in repository.")
+
+    cmd = ["docker", "build", "-t", image, "-f", str(dockerfile), str(repo_dir)]
+    try:
+        # Build step executes repository code: strip LLM/API secrets from environment.
+        return job_manager.start(
+            kind="project_build",
+            label=f"Build project image: {image}",
+            cmd=cmd,
+            cwd=repo_dir,
+            strip_secrets=True,
+        )
+    except JobBusyError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.delete("/api/projects/{project_id}")
+def remove_project(project_id: str) -> Dict[str, Any]:
+    if not proj_store.delete_project(project_id):
+        raise HTTPException(status_code=404, detail="Project not found.")
+    return {"ok": True}
 
 
 # ── Static UI ─────────────────────────────────────────────────────────────────

@@ -22,6 +22,7 @@ import {
   type EvalRunPayload,
   type GateRunPayload,
   type JobRecord,
+  type ProjectRecord,
 } from "@/lib/api";
 
 interface RunScreenProps {
@@ -31,6 +32,7 @@ interface RunScreenProps {
   onStartEval: (payload: EvalRunPayload) => Promise<void>;
   onCancelJob: () => void;
   initialResumeBatch?: string | null;
+  activeProject?: ProjectRecord | null;
 }
 
 export function RunScreen({
@@ -40,6 +42,7 @@ export function RunScreen({
   onStartEval,
   onCancelJob,
   initialResumeBatch = null,
+  activeProject = null,
 }: RunScreenProps) {
   const optionsQuery = useQuery({
     queryKey: ["run-options"],
@@ -60,11 +63,19 @@ export function RunScreen({
 
   // Gate Run state
   const [version, setVersion] = useState("v1.0.0");
-  const [subjectKind, setSubjectKind] = useState<"variant" | "image">("variant");
-  const [variant, setVariant] = useState("hardened");
-  const [agentImage, setAgentImage] = useState("");
+  const [subjectKind, setSubjectKind] = useState<"variant" | "image">(
+    activeProject ? "image" : "variant"
+  );
+  const [variant, setVariant] = useState(activeProject?.variant ?? "hardened");
+  const [agentImage, setAgentImage] = useState(activeProject?.agent_image ?? "");
   const [deployExternal, setDeployExternal] = useState(false);
-  const [library, setLibrary] = useState("attacks/attack_library.yaml");
+  const [library, setLibrary] = useState(() => {
+    if (!activeProject) return "attacks/attack_library.yaml";
+    const lp = activeProject.library.replace(/\\/g, "/");
+    return lp.includes(":") || lp.startsWith("/")
+      ? activeProject.library
+      : `${activeProject.repo_path.replace(/[\\/]+$/, "")}\\${activeProject.library}`;
+  });
   const [repeat, setRepeat] = useState(1);
   const [skipJudge, setSkipJudge] = useState(false);
   const [dryRun, setDryRun] = useState(true);
@@ -563,6 +574,11 @@ export function RunScreen({
                 </b>
               </span>
             </div>
+            {estAgentTokens > 200_000 && (
+              <div className="pt-1 text-amber-600 dark:text-amber-400 font-medium">
+                Warning: Estimated tokens (~{estAgentTokens.toLocaleString()}) exceed Groq&apos;s 200,000 tokens/day free-tier cap per model. Use a tagged subset (--tag) or separate runs across days.
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-3">
